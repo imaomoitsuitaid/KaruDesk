@@ -20,12 +20,14 @@ void Client::run() {
     auto s = std::make_shared<Session>(); auto rx = std::make_unique<VideoRx>(
       [p = s.get()](Pkt t, const void* d, size_t n) { p->send(t, d, n); },
       [this](Frame&& f) { { Lock l(qM_); if (f.key) fq_.clear(); fq_.push_back(std::move(f)); } q_.set(); });
+    auto au = std::make_shared<AudioRx>([p = s.get()](const Bytes& b) { p->send(ANACK, b.data(), b.size()); }, playAudio); au->tap = onSound; AudioRx* ap = au.get();
     VideoRx* rp = rx.get(); Session* sp = s.get();
     auto fbT = std::make_shared<uint32_t>(0);
     s->onUp = [this] { up_ = true; };
-    s->onPkt = [this, rp](Pkt t, const uint8_t* p, size_t n) { if (t == VIDEO) { rp->onVideo(p, n); Lock l(stM_); st_.bytes += (uint32_t)n; } };
+    s->onPkt = [this, rp, ap](Pkt t, const uint8_t* p, size_t n) { if (t == AUDIO) { if (audioOn_) ap->onPacket(p, n); } else if (t == VIDEO) { rp->onVideo(p, n); Lock l(stM_); st_.bytes += (uint32_t)n; } };
     s->onMsg = [this](const Bytes& m) { if (onMsg) onMsg(m); };
-    s->onTick = [this, rp, sp, fbT] {
+    s->onTick = [this, rp, sp, ap, fbT] {
+      ap->tick();
       if (needKey_.exchange(false)) rp->needKey();
       rp->tick(sp->rtt(), sp->lastFrame);
       uint32_t t = nowMs();
@@ -63,14 +65,15 @@ void Client::run() {
     while (!stop_ && !s->connected() && !s->dead()) stopEv_.wait(10);
     bool was = s->connected();
     if (was) {
-      sendView(); state(L""); again = true;
+      { Wr w; w.put<uint8_t>(M_VERSION).raw(KARU_VER, strlen(KARU_VER)); sendMsg(w.b); }
+      sendView(); sendMsg({M_AUDIO, (uint8_t)audioOn_.load()}); state(L""); again = true;
       while (!stop_ && !s->dead()) { stopEv_.wait(100); if (stop_) break; }
     }
     up_ = false;
     bool bye = s->bye;
     s->stop(true);
     std::unique_ptr<VideoRx> old; { Lock l(sM_); s_.reset(); old = std::move(rx_); }
-    if (bye) { state(L"相手のPC側で切断されました。"); if (onEnded) onEnded(); break; }
+    if (bye) { state(L"別のPCがつないだので、ここは切断されました。\nもう一度使うには、開き直してください。"); if (onEnded) onEnded(); break; }
     if (!was && !stop_) {
       state(L"相手は見つかりましたが、直接つなぐ道が通りません。\nどちらかのネットワークが塞いでいる可能性があります。\n（試し続けています）");
       stopEv_.wait(4000);

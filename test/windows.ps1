@@ -5,14 +5,16 @@ function Start-T($name, [string[]]$a) { Start-Process $t -ArgumentList $a -PassT
 function Done($name, $p, $sec) { if (-not $p.WaitForExit($sec * 1000)) { $p.Kill(); $script:bad += "$name (timeout)" } elseif (-not (Select-String -Quiet '^PASSED' "logs/$name.txt")) { $script:bad += $name } }
 
 $ps = [ordered]@{}
-foreach ($x in 'crypto','0','30','80','strangers') { $ps["unit-$x"] = Start-T "unit-$x" @('unit', $x) }
+foreach ($x in 'crypto','0','30','80','strangers','jitter') { $ps["unit-$x"] = Start-T "unit-$x" @('unit', $x) }
 $ps['codec'] = Start-T 'codec' @('codec')
 $i = 0; foreach ($u in 'wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','ntfy://ntfy.sh:443/') { $i++; $ps["relay-$i"] = Start-T "relay-$i" @('signal', $u) }
+$ps['pair'] = Start-T 'pair' @('pair', 'wss://broker.emqx.io:8084/mqtt')
 foreach ($k in $ps.Keys) { Done $k $ps[$k] 60 }
 
 # installed service, driven by the test client through the public relays
 $p = Start-Process $app '--host-install' -PassThru -Wait; if ($p.ExitCode) { $bad += 'install' }
 if ((Get-Service KaruDesk).Status -ne 'Running') { $bad += 'service not running' }
+if ((Get-Service KaruDesk).StartType -ne 'Automatic') { $bad += 'service would not start with Windows' }
 $code = Get-Content "$env:ProgramData\KaruDesk\host.key" -Raw
 (Get-Acl "$env:ProgramData\KaruDesk\host.key").Access | Format-Table IdentityReference, FileSystemRights | Out-String | Set-Content logs/acl.txt
 if ((Get-Acl "$env:ProgramData\KaruDesk\host.key").Access | Where-Object { $_.IdentityReference -notmatch 'SYSTEM|Administrators' }) { $bad += 'key readable by others' }

@@ -11,10 +11,10 @@ using Cands = std::vector<Addr>;
 void putCands(Wr& w, const Cands& c);
 Cands getCands(Rd& r);
 
-enum Pkt : uint8_t { PING = 1, PONG, VIDEO, NACK, KEYREQ, FEEDBACK, MOVE, REL, ACK, BYE };
+enum Pkt : uint8_t { PING = 1, PONG, VIDEO, NACK, KEYREQ, FEEDBACK, MOVE, REL, ACK, BYE, AUDIO, ANACK };
 enum Msg : uint8_t {   // reliable, ordered
   M_VIDEOINFO = 1, M_CURSOR, M_CLIP, M_STATUS,                                   // host → client (CLIP both ways)
-  M_KEY = 32, M_BUTTON, M_WHEEL, M_MREL, M_MONITOR, M_VIEW, M_RELEASE            // client → host
+  M_KEY = 32, M_BUTTON, M_WHEEL, M_MREL, M_MONITOR, M_VIEW, M_RELEASE, M_AUDIO, M_VERSION            // client → host
 };
 constexpr size_t MAX_PLAIN = 1176;       // + counter + tag = 1200-byte datagrams
 constexpr size_t FRAG = 1160;
@@ -26,10 +26,10 @@ public:
   ~Session();
   Cands gather();                                   // own addresses incl. the public ones (STUN), < 1 s
   void start(const Key& psk, const Key& shared, const Bytes& clientPub, const Bytes& hostPub, const Cands& peer, bool host);
-  void stop(bool bye);
+  void stop(bool bye, uint8_t why = 0);              // why 1: do not come back
   bool connected() const { return state_ == 1; }
   bool dead() const { return state_ == 2; }
-  std::atomic<bool> bye{false};                     // the other side hung up on purpose
+  std::atomic<bool> bye{false};                     // the other side hung up and does not want a new call
   bool send(Pkt t, const void* p, size_t n);
   void sendMsg(const Bytes& m);                     // reliable
   uint32_t rtt() const { return rtt_; }

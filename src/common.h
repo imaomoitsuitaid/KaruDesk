@@ -19,7 +19,10 @@
 #include <thread>
 #include <vector>
 
-#define KARU_VERSION L"1.0.1"
+#include "version.h"          // written by make from VERSION
+#define KARU_W2(x) L##x
+#define KARU_W(x) KARU_W2(x)
+#define KARU_VERSION KARU_W(KARU_VER)
 #define APP_NAME L"KaruDesk"
 
 using Bytes = std::vector<uint8_t>;

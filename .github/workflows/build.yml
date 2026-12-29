@@ -7,7 +7,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update -q && sudo apt-get install -yq g++-mingw-w64-x86-64-posix
-      - run: make -j4
+      - run: make -j4 && cp out/KaruDesk.exe out/karutest.exe /tmp && make -j4 VER=1.0.9 out/KaruDesk.exe && mv out/KaruDesk.exe out/old.exe && cp /tmp/*.exe out/
       - uses: actions/upload-artifact@v4
         with: { name: exe, path: "out/*.exe" }
   test:
@@ -34,4 +34,15 @@ jobs:
         run: |
           v=v$(cat VERSION)
           gh release view "$v" >/dev/null 2>&1 && { echo "$v is already out"; exit 0; }
-          gh release create "$v" out/KaruDesk.exe --title "KaruDesk $v" --notes-file CHANGES.md --target "$GITHUB_SHA"
+          gh release create "$v" out/KaruDesk.exe out/karutest.exe --title "KaruDesk $v" --notes-file CHANGES.md --target "$GITHUB_SHA"
+  update:          # an older installed copy must bring itself to the release
+    needs: release
+    if: ${{ !github.event.repository.private }}
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: exe, path: out }
+      - run: ./test/update.ps1
+        shell: pwsh

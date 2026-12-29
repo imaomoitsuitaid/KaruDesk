@@ -1,15 +1,16 @@
 #include <windows.h>
+#include "version.h"
 1 ICON "app.ico"
 1 24 "app.manifest"
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,0,1,0
-PRODUCTVERSION 1,0,1,0
+FILEVERSION KARU_VERC
+PRODUCTVERSION KARU_VERC
 BEGIN
  BLOCK "StringFileInfo" BEGIN BLOCK "041104b0" BEGIN
   VALUE "FileDescription", "KaruDesk"
   VALUE "ProductName", "KaruDesk"
-  VALUE "FileVersion", "1.0.1"
-  VALUE "ProductVersion", "1.0.1"
+  VALUE "FileVersion", KARU_VER
+  VALUE "ProductVersion", KARU_VER
  END END
  BLOCK "VarFileInfo" BEGIN VALUE "Translation", 0x411, 1200 END
 END

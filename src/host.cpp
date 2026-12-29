@@ -1,6 +1,8 @@
 #include "host.h"
+#include "audio.h"
 #include "media.h"
 #include "signal.h"
+#include "update.h"
 #include "video.h"
 #include "handshake.h"
 
@@ -73,15 +75,16 @@ public:
 };
 
 // ---------------------------------------------------------------- one connected viewer
+static HANDLE gAskUpdate;      // tells the service that a newer viewer exists
 static std::mutex gClipM; static std::wstring gClip; static HWND gHostWnd;       // clipboard text shared with the UI thread
 enum { WM_APP_SETCLIP = WM_APP + 1, WM_APP_BAR };
 
 class HostSession {
 public:
   Session net;
-  uint32_t born = nowMs();
+  bool replaced = false;
   Bytes nonce, answer;
-  ~HostSession() { stop_ = true; if (cap_.joinable()) cap_.join(); net.stop(true); tx_.reset(); inj_.reset(); }
+  ~HostSession() { stop_ = true; if (cap_.joinable()) cap_.join(); { Lock l(auM_); audio_.reset(); } net.stop(true, replaced ? 1 : 0); tx_.reset(); inj_.reset(); }
   void setup() {
     net.onUp = [this] {
       logf("connected from %s", net.peerStr().c_str());
@@ -92,6 +95,7 @@ public:
       Rd r(p, n);
       if (t == NACK) tx_->onNack(p, n);
       else if (t == KEYREQ) wantKey_ = true;
+      else if (t == ANACK) { Lock l(auM_); if (audio_) audio_->onNack(p, n); }
       else if (t == FEEDBACK) tx_->onFeedback(p, n);
       else if (t == MOVE) {
         uint32_t s = r.get<uint32_t>(); uint16_t x = r.get<uint16_t>(), y = r.get<uint16_t>();
@@ -111,6 +115,11 @@ public:
       else if (t == M_MREL) { int dx = r.get<int16_t>(), dy = r.get<int16_t>(); if (r.ok) inj_->rel(dx, dy); }
       else if (t == M_MONITOR) monReq_ = r.get<uint8_t>();
       else if (t == M_VIEW) { UINT w = r.get<uint16_t>(), h = r.get<uint16_t>(); if (r.ok && w >= 320 && h >= 200) view_ = w << 16 | h; }
+      else if (t == M_AUDIO) {
+        bool on = r.get<uint8_t>(); Lock l(auM_);
+        if (!on) audio_.reset(); else if (!audio_) audio_ = std::make_unique<AudioTx>([this](const Bytes& b) { net.send(AUDIO, b.data(), b.size()); });
+      }
+      else if (t == M_VERSION) { if (gAskUpdate && newer(std::string((const char*)r.p, r.n), KARU_VER)) SetEvent(gAskUpdate); }
       else if (t == M_RELEASE) inj_->release();
       else if (t == M_CLIP && r.n % 2 == 0) {
         { Lock l(gClipM); gClip.assign((const wchar_t*)r.p, r.n / 2); }
@@ -123,6 +132,7 @@ private:
   void status(uint8_t c) { if (c != status_) { status_ = c; net.sendMsg({M_STATUS, c}); } }
   void capture();
   void cursor();
+  std::mutex auM_; std::unique_ptr<AudioTx> audio_;
   std::unique_ptr<VideoTx> tx_; std::unique_ptr<Injector> inj_;
   MonitorRect mon_; std::thread cap_; std::atomic<bool> stop_{false}, wantKey_{true};
   std::atomic<int> monReq_{-1}; std::atomic<uint32_t> view_{0};
@@ -292,10 +302,9 @@ static LRESULT CALLBACK barProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     HBRUSH b = CreateSolidBrush(RGB(32, 32, 36)); FillRect(dc, &r, b); DeleteObject(b);
     static HFONT f = CreateFontW(-14, 0, 0, 0, 500, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Yu Gothic UI");
     SelectObject(dc, f); SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255));
-    DrawTextW(dc, L"遠隔操作中（クリックで切断）", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(dc, L"遠隔操作中", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     EndPaint(h, &p); return 0;
   }
-  if (m == WM_LBUTTONUP) { std::shared_ptr<HostSession> c; { Lock k(gCurM); c.swap(gCur); } if (c) logf("disconnected at this PC"); ShowWindow(h, SW_HIDE); std::thread([c]() mutable { c.reset(); }).detach(); return 0; }
   if (m == WM_CLIPBOARDUPDATE) {
     std::shared_ptr<HostSession> c; { Lock k(gCurM); c = gCur; }
     std::wstring s; if (c && c->live && clipGet(h, s) && s != gClipSeen) { gClipSeen = s; c->net.sendMsg(clipMsg(s)); }
@@ -303,7 +312,7 @@ static LRESULT CALLBACK barProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   }
   if (m == WM_APP_SETCLIP) { std::wstring s; { Lock k(gClipM); s = gClip; } gClipSeen = s; clipSet(h, s); return 0; }
   if (m == WM_APP_BAR) {
-    if (w) { int x = GetSystemMetrics(SM_CXSCREEN); SetWindowPos(h, HWND_TOPMOST, x - 260, 0, 230, 28, SWP_NOACTIVATE | SWP_SHOWWINDOW); }
+    if (w) { int x = GetSystemMetrics(SM_CXSCREEN); SetWindowPos(h, HWND_TOPMOST, x - 290, 0, 120, 26, SWP_NOACTIVATE | SWP_SHOWWINDOW); }
     else ShowWindow(h, SW_HIDE);
     return 0;
   }
@@ -312,17 +321,18 @@ static LRESULT CALLBACK barProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   return DefWindowProcW(h, m, w, l);
 }
 static void uiThread(Event* ready) {
-  WNDCLASSW c{}; c.lpfnWndProc = barProc; c.hInstance = GetModuleHandleW(nullptr); c.lpszClassName = L"KaruDeskBar"; c.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_HAND);
+  WNDCLASSW c{}; c.lpfnWndProc = barProc; c.hInstance = GetModuleHandleW(nullptr); c.lpszClassName = L"KaruDeskBar"; c.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
   RegisterClassW(&c);
-  gHostWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, c.lpszClassName, L"KaruDesk", WS_POPUP, 0, 0, 230, 28, nullptr, nullptr, c.hInstance, nullptr);
-  if (gHostWnd) { SetWindowDisplayAffinity(gHostWnd, 0x11 /*WDA_EXCLUDEFROMCAPTURE*/); AddClipboardFormatListener(gHostWnd); }
+  gHostWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT /* clicks fall through: the viewer cannot see this bar */, c.lpszClassName, L"KaruDesk", WS_POPUP, 0, 0, 120, 26, nullptr, nullptr, c.hInstance, nullptr);
+  if (gHostWnd) { SetLayeredWindowAttributes(gHostWnd, 0, 210, LWA_ALPHA); SetWindowDisplayAffinity(gHostWnd, 0x11 /*WDA_EXCLUDEFROMCAPTURE*/); AddClipboardFormatListener(gHostWnd); }
   ready->set();
   MSG m; while (GetMessageW(&m, nullptr, 0, 0) > 0) DispatchMessageW(&m);
   gHostWnd = nullptr;
 }
 
 // ---------------------------------------------------------------- accepting viewers
-void runHost(const Key& psk, HANDLE stopEv, std::vector<std::string> brokers, bool ui) {
+void runHost(const Key& psk, HANDLE stopEv, std::vector<std::string> brokers, bool ui, HANDLE busyEv, HANDLE askUpdate) {
+  gAskUpdate = askUpdate;
   std::thread uit; if (ui) { Event e; uit = std::thread(uiThread, &e); e.wait(5000); }
   std::mutex m; std::vector<std::shared_ptr<HostSession>> pend; std::deque<std::pair<Bytes, Bytes>> done;
   uint32_t lastHello = 0; int building = 0; std::set<Bytes> inWork;
@@ -360,13 +370,14 @@ void runHost(const Key& psk, HANDLE stopEv, std::vector<std::string> brokers, bo
     { Lock l(m);
       for (size_t i = 0; i < pend.size();) {
         if (pend[i]->net.dead()) { trash.push_back(pend[i]); pend.erase(pend.begin() + i); logf("a viewer called but no direct path was found"); }
-        else if (pend[i]->live) { Lock k(gCurM); if (gCur) trash.push_back(gCur); gCur = pend[i]; pend.erase(pend.begin() + i); }
+        else if (pend[i]->live) { Lock k(gCurM); if (gCur) { gCur->replaced = true; trash.push_back(gCur); } gCur = pend[i]; pend.erase(pend.begin() + i); }
         else i++;
       } }
     bool on;
     { Lock k(gCurM); if (gCur && gCur->net.dead()) { trash.push_back(gCur); gCur.reset(); logf("viewer left"); } on = !!gCur; }
     if (on != bar) {
-      bar = on; if (gHostWnd) PostMessageW(gHostWnd, WM_APP_BAR, on, 0);
+      bar = on; if (busyEv) { if (on) SetEvent(busyEv); else ResetEvent(busyEv); }
+      if (gHostWnd) PostMessageW(gHostWnd, WM_APP_BAR, on, 0);
       SetThreadExecutionState(ES_CONTINUOUS | (on ? ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED : 0));
     }
     trash.clear();

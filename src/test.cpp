@@ -1,5 +1,9 @@
 // Tests. "unit" runs anywhere (Wine too); "host" / "client" run the real thing without installing a service.
 #include "client.h"
+#include "pair.h"
+#include "pake.h"
+#include "update.h"
+#include <cmath>
 #include "host.h"
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +47,63 @@ static void codec() {
   CHECK(in == 300 && dec); CHECK(out >= 298 && w == W && h == H);
 }
 
+static Key hk(const char* s) { Key k; for (int i = 0; i < 32; i++) { char b[3] = {s[i * 2], s[i * 2 + 1], 0}; k[i] = (uint8_t)strtoul(b, nullptr, 16); } return k; }
+static std::string hx(const void* p, size_t n) { std::string s; for (size_t i = 0; i < n; i++) { char b[3]; snprintf(b, 3, "%02x", ((const uint8_t*)p)[i]); s += b; } return s; }
+static void update() {
+  printf("-- update rules\n");
+  CHECK(newer("1.1.0", "1.0.9") && newer("1.10.0", "1.9.9") && newer("2.0.0", "1.99.99") && !newer("1.1.0", "1.1.0") && !newer("1.0.9", "1.1.0") && !newer("1.2", "1.1.0") && !newer("1.2.0-x", "1.1.0") && !newer("", "1.0.0"));
+  std::string d(64, 'a'), j = "{\"tag_name\":\"v1.2.3\",\"name\":\"KaruDesk.exe\",\"assets\":[{\"name\":\"other\",\"digest\":\"sha256:" + std::string(64, 'b') + "\"},{\"name\": \"KaruDesk.exe\",\"size\":1,\"digest\": \"sha256:" + d + "\"}]}"; Release r;
+  CHECK(parseRelease(j, r) && r.version == "1.2.3" && r.sha256 == d);
+  CHECK(!parseRelease("{\"message\":\"Not Found\"}", r) && !parseRelease("", r) && !parseRelease(j.substr(0, j.size() - 12), r)); std::string k = j; k.replace(k.find("v1.2.3"), 6, "v1/../"); CHECK(!parseRelease(k, r)); k = j; k.replace(k.rfind("sha256"), 6, "md5___"); CHECK(!parseRelease(k, r));
+}
+static void pake() {
+  printf("-- short-number pairing: RFC 9382 vector\n");
+  Key w = hk("2ee57912099d31560b3a44b1184b9b4866e904c49d12ac5042c97dca461b1a5f");
+  Spake2 a(true, "server", "client", w, hk("43dd0fd7215bdcb482879fca3220c6a968e66d70b1356cac18bb26c84a78d729")), b(false, "server", "client", w, hk("dcb60106f276b02606d8ef0a328c02e4b629f84f89786af5befb0bc75b6e66be"));
+  CHECK(hx(a.msg.data(), 65) == "04a56fa807caaa53a4d28dbb9853b9815c61a411118a6fe516a8798434751470f9010153ac33d0d5f2047ffdb1a3e42c9b4e6be662766e1eeb4116988ede5f912c");
+  CHECK(hx(b.msg.data(), 65) == "0406557e482bd03097ad0cbaa5df82115460d951e3451962f1eaf4367a420676d09857ccbc522686c83d1852abfa8ed6e4a1155cf8f1543ceca528afb591a1e0b7");
+  CHECK(a.finish(b.msg) && b.finish(a.msg));
+  CHECK(hx(a.confirmMine.data(), 32) == "58ad4aa88e0b60d5061eb6b5dd93e80d9c4f00d127c65b3b35b1b5281fee38f0" && hx(b.confirmMine.data(), 32) == "d3e2e547f1ae04f2dbdbf0fc4b79f8ecff2dff314b5d32fe9fcef2fb26dc459b");
+  CHECK(a.secret == b.secret && sameKey(a.confirmPeer, b.confirmMine));
+  double t = nowUs(); Spake2 c(true, "12345678"), d(false, "12345678"), e(false, "12345679"); CHECK(c.finish(d.msg) && d.finish(c.msg) && c.secret == d.secret && sameKey(c.confirmPeer, d.confirmMine)); printf("   %.0f ms\n", (nowUs() - t) / 1000);
+  CHECK(e.finish(c.msg) && !sameKey(e.confirmPeer, c.confirmMine) && e.secret != c.secret);
+  Bytes bad = d.msg; bad[40] ^= 1; CHECK(!c.finish(bad)); bad.assign(65, 0); CHECK(!c.finish(bad)); bad.resize(3); CHECK(!c.finish(bad));
+}
+static void pairing(const std::string& url) {
+  printf("-- pairing through %s\n", url.c_str());
+  std::mutex m; std::string shown; std::vector<std::string> all; std::atomic<int> paired{0}; std::string code = newCode(), got; std::atomic<bool> no{false};
+  PairHost h(code, [&](const std::string& d, bool ok) { Lock l(m); if (ok) paired++; else { shown = d; all.push_back(d); } }, {url});
+  waitFor([&] { Lock l(m); return !shown.empty(); }, 5000); Sleep(800); std::string d; { Lock l(m); d = shown; }
+  std::string wrong = d; wrong[7] = wrong[7] == '9' ? '0' : wrong[7] + 1;
+  CHECK(pairClient(wrong, got, no, {url}, 12000) == PairResult::wrong && got.empty());
+  CHECK(pairClient(d, got, no, {url}, 12000) == PairResult::ok && got == code && paired == 1);
+  CHECK(pairClient(d, got, no, {url}, 4000) == PairResult::notFound);                 // used up
+  CHECK(waitFor([&] { Lock l(m); return all.size() == 2; }, 12000)); Sleep(800); { Lock l(m); d = shown; } wrong = d; wrong[7] = wrong[7] == '9' ? '0' : wrong[7] + 1; got.clear();
+  int w = 0; for (int i = 0; i < 3; i++) w += pairClient(wrong, got, no, {url}, 8000) == PairResult::wrong;
+  CHECK(w == 3); CHECK(pairClient(d, got, no, {url}, 3000) == PairResult::notFound && got.empty());      // three wrong guesses kill the number
+  CHECK(waitFor([&] { Lock l(m); return all.size() == 3; }, 12000));
+}
+static void jitter() {
+  printf("-- sound: jitter buffer\n");
+  // a ramp-free sine sent as 5 ms packets that arrive late, shuffled, or not at all; read in 10 ms bites
+  for (int loss : {0, 5}) for (int drift : {0, 300}) {
+    Jitter j; std::multimap<double, uint32_t> net; auto sample = [](uint64_t i) { return (int16_t)(8000 * sin(i * 0.0576)); }; int lost = 0;
+    for (uint32_t s = 1; s <= 6000; s++) { double t = s * 5.0 * (1 - drift * 1e-6) + 20 + rand() % 12; if (rand() % 100 < loss) { lost++; if (rand() % 100 < 90) net.emplace(t + 25, s); } else net.emplace(t, s); }
+    std::vector<int16_t> o(960); int jumps = 0, zero = 0, total = 0; int prev = 0; bool started = false;
+    for (double t = 0; t < 30000; t += 10) {
+      while (!net.empty() && net.begin()->first <= t) { uint32_t s = net.begin()->second; int16_t d[480]; for (int i = 0; i < 240; i++) d[i * 2] = d[i * 2 + 1] = sample((uint64_t)s * 240 + i); j.put(s, d); net.erase(net.begin()); }
+      j.read(o.data(), 480);
+      for (int i = 0; i < 480; i++) { int x = o[i * 2]; started |= x != 0; if (started) { total++; zero += x == 0 && prev == 0; jumps += abs(x - prev) > 1500; } prev = x; }
+    }
+    printf("   loss %d%%, drift %d ppm: %d lost, %u hidden, ran dry %u, %d clicks, %.2f%% gaps, holds %u ms\n", loss, drift, lost, j.hidden, j.dry, jumps, 100.0 * zero / total, j.target() * 5);
+    CHECK(total > 29 * 48000 && zero < total / 200 && j.dry < 4 && jumps <= (int)(j.hidden * 2 + j.dry * 2));
+  }
+}
+static void tone(int secs) {          // almost inaudible (-66 dB): exercises playback
+  AudioRx rx([](const Bytes&) {}); uint32_t s = 0; double t0 = nowUs();
+  while (nowUs() - t0 < secs * 1e6) { while (s * 5000.0 < nowUs() - t0) { Wr w; w.put(++s).put<uint32_t>(48000); for (uint32_t i = 0; i < AFRAMES; i++) { int16_t x = (int16_t)(16 * sin((s * 240.0 + i) * 6.2831853 * 1000 / 48000)); w.put(x).put(x); } rx.onPacket(w.b.data(), w.b.size()); } Sleep(2); }
+}
+
 struct Pair {
   Session h, c; Key kh, kc;
   Pair(const Key& a, const Key& b) : kh(a), kc(b) {}
@@ -83,7 +144,7 @@ static void session(uint32_t loss) {
   printf("   %zu/%u frames shown, %d skips, %d key requests, rtt %u ms, rate %.1f Mbps\n", vr.size(), id, jumps, keys.load(), p.c.rtt(), tx->bitrate() / 1e6);
   CHECK(vr.size() > (loss > 50 ? 260 : 285));
   p.h.lastFrame = 0; gTestLoss = 0;
-  p.c.stop(true); CHECK(waitFor([&] { return p.h.dead() && p.h.bye; }, 1000));
+  p.c.stop(true, 1); CHECK(waitFor([&] { return p.h.dead() && p.h.bye; }, 1000));
   p.h.stop(false);
 }
 static void strangers() {
@@ -120,10 +181,14 @@ int wmain(int n, wchar_t** a) {
   std::string cmd = n > 1 ? narrow(a[1]) : ""; std::vector<std::string> br; auto arg = [&](int i) { return i < n ? narrow(a[i]) : std::string(); };
   if (cmd == "unit") {   // unit [crypto|0|30|80|strangers]: parts can run side by side
     std::string p = arg(2); bool all = p.empty();
-    if (all || p == "crypto") crypto();
+    if (all || p == "crypto") { crypto(); pake(); update(); }
     for (int l : {0, 30, 80}) if (all || p == std::to_string(l)) session(l);
-    if (all || p == "strangers") strangers(); }
+    if (all || p == "strangers") strangers();
+    if (all || p == "jitter") jitter(); }
+  else if (cmd == "latest") { Release r; CHECK(latestRelease(r)); wchar_t t[MAX_PATH]; GetTempPathW(MAX_PATH, t); std::wstring f = std::wstring(t) + L"karu-latest.exe"; CHECK(downloadRelease(r, f)); printf("   v%s\n", r.version.c_str()); r.sha256[0] = r.sha256[0] == '0' ? '1' : '0'; CHECK(!downloadRelease(r, f)); DeleteFileW(f.c_str()); }
+  else if (cmd == "pair") pairing(arg(2));
   else if (cmd == "codec") codec();
+  else if (cmd == "tone") tone(atoi(arg(2).c_str()));
   else if (cmd == "signal") for (int i = 2; i < n; i++) signalTest(arg(i));
   else if (cmd == "host" || cmd == "client") {            // host|client CODE SECONDS [broker...]
     Key k; if (!codeToKey(arg(2), k)) return 2; int secs = atoi(arg(3).c_str()); for (int i = 4; i < n; i++) br.push_back(arg(i));
@@ -136,10 +201,13 @@ int wmain(int n, wchar_t** a) {
       c.onState = [](const std::wstring& s) { logf("state: %s", s.empty() ? "connected" : narrow(s).c_str()); };
       c.onMsg = [&](const Bytes& b) { msgs++; if (b[0] == M_VIDEOINFO || b[0] == M_STATUS) logf("msg %d (%zu bytes)", b[0], b.size()); };
       c.onPicture = [&](Gpu&, ID3D11Texture2D*, UINT, UINT w, UINT h, uint32_t cap) { static bool f = false; if (!f) { f = true; logf("first picture %ux%u", w, h); } if (cap) { Lock l(m); lat.push_back(nowMs() - cap); } };
+      std::atomic<uint32_t> snd{0}, peak{0}, cross{0}; c.playAudio = false;      // playing it here would be captured again
+      c.onSound = [&](const int16_t* d, uint32_t n) { static int16_t pv = 0; snd++; for (uint32_t i = 0; i < n; i++) { int16_t x = d[i * 2]; peak = std::max<uint32_t>(peak, (uint32_t)abs(x)); cross += pv < 0 && x >= 0; pv = x; } };
       c.setView(1920, 1080); c.start();
       for (int i = 0; i < secs; i++) {
         double p = cpuMs(); Sleep(1000); Stats s = c.takeStats(); Lock l(m); std::sort(lat.begin(), lat.end());
         logf("%u fps, %.2f Mbps, rtt %u ms, lost %u, decode %.1f ms, capture-to-decoded median %d / p95 %d ms, cpu %.1f%%", s.frames, s.bytes * 8 / 1e6, s.rtt, s.lost, s.frames ? s.decodeMs / s.frames : 0, lat.empty() ? -1 : (int)lat[lat.size() / 2], lat.empty() ? -1 : (int)lat[lat.size() * 95 / 100], (cpuMs() - p) / 10); lat.clear();
+        if (snd) logf("  sound: %u packets, peak %u, about %u Hz", snd.exchange(0), peak.exchange(0), cross.exchange(0));
       }
       c.stop();
     }

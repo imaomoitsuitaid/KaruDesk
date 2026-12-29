@@ -1,4 +1,5 @@
 #include "service.h"
+#include "update.h"
 #include <aclapi.h>
 #include <sddl.h>
 #include <shlobj.h>
@@ -35,6 +36,21 @@ static HANDLE spawnAgent(DWORD session, HANDLE job) {
   if (t) CloseHandle(t);
   return pi.hProcess;
 }
+// Looks for a new version a minute after start, every six hours, and when a newer viewer has been here. Never while in use.
+static void updater(HANDLE stop, HANDLE busy, HANDLE ask) {
+  DWORD wait = 60000; HANDLE h[2] = {stop, ask};
+  for (;;) {
+    DWORD r = WaitForMultipleObjects(2, h, FALSE, wait); if (r == WAIT_OBJECT_0) return;
+    wait = 6 * 3600 * 1000; Release rel; std::wstring f = dataDir() + L"\\KaruDesk-new.exe";
+    if (!latestRelease(rel) || !newer(rel.version, KARU_VER) || fileVersion(selfPath() + L".bad") == rel.version /* tried, did not start */ || !downloadRelease(rel, f)) continue;
+    while (WaitForSingleObject(busy, 0) == WAIT_OBJECT_0) if (WaitForSingleObject(stop, 5000) == WAIT_OBJECT_0) return;
+    std::wstring exe = selfPath(); bool ok = swapExe(exe, f); DeleteFileW(f.c_str());
+    logf("update to %s: %s", rel.version.c_str(), ok ? "restarting" : "could not replace the program"); if (!ok) continue;
+    std::wstring cmd = L"\"" + exe + L"\" --restart-updated"; STARTUPINFOW si{}; si.cb = sizeof si; PROCESS_INFORMATION pi;
+    if (CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); return; }
+    MoveFileExW((exe + L".old").c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING);
+  }
+}
 static void WINAPI svcMain(DWORD, LPWSTR*) {
   gStop = CreateEventW(nullptr, TRUE, FALSE, nullptr); gWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   gSt = RegisterServiceCtrlHandlerExW(SVC, control, nullptr);
@@ -44,21 +60,23 @@ static void WINAPI svcMain(DWORD, LPWSTR*) {
   PSECURITY_DESCRIPTOR sd = nullptr; ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)", SDDL_REVISION_1, &sd, nullptr);
   SECURITY_ATTRIBUTES sa{sizeof sa, sd, FALSE};
   HANDLE agentStop = CreateEventW(&sa, TRUE, FALSE, STOP_EVENT);
+  HANDLE busy = CreateEventW(&sa, TRUE, FALSE, BUSY_EVENT), ask = CreateEventW(&sa, FALSE, FALSE, UPDATE_EVENT);
+  std::thread up(updater, gStop, busy, ask);
   HANDLE job = CreateJobObjectW(nullptr, nullptr); JOBOBJECT_EXTENDED_LIMIT_INFORMATION ji{}; ji.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
   SetInformationJobObject(job, JobObjectExtendedLimitInformation, &ji, sizeof ji);
   if (noSleep()) SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
   HANDLE agent = nullptr; DWORD sess = 0xFFFFFFFF; DWORD wait = 0; uint32_t began = 0;
-  auto end = [&] { if (!agent) return; SetEvent(agentStop); if (WaitForSingleObject(agent, 5000) != WAIT_OBJECT_0) TerminateProcess(agent, 1); CloseHandle(agent); agent = nullptr; ResetEvent(agentStop); };
+  auto end = [&] { if (!agent) return; SetEvent(agentStop); if (WaitForSingleObject(agent, 5000) != WAIT_OBJECT_0) TerminateProcess(agent, 1); CloseHandle(agent); agent = nullptr; ResetEvent(agentStop); ResetEvent(busy); };
   for (;;) {
     HANDLE h[3] = {gStop, gWake, agent};
     DWORD r = WaitForMultipleObjects(agent ? 3 : 2, h, FALSE, agent ? INFINITE : wait);
     if (r == WAIT_OBJECT_0) break;
-    if (r == WAIT_OBJECT_0 + 2) { DWORD c = 0; GetExitCodeProcess(agent, &c); logf("agent ended (%lu)", c); CloseHandle(agent); agent = nullptr; wait = nowMs() - began > 60000 ? 500 : 5000; continue; }
+    if (r == WAIT_OBJECT_0 + 2) { DWORD c = 0; GetExitCodeProcess(agent, &c); logf("agent ended (%lu)", c); CloseHandle(agent); agent = nullptr; ResetEvent(busy); wait = nowMs() - began > 60000 ? 500 : 5000; continue; }
     DWORD now = WTSGetActiveConsoleSessionId();
     if (agent && now != sess) end();
     if (!agent) { wait = 3000; if (now != 0xFFFFFFFF) { sess = now; began = nowMs(); agent = spawnAgent(now, job); } }
   }
-  end(); CloseHandle(job); logf("service stopped"); report(SERVICE_STOPPED);
+  end(); CloseHandle(job); up.join(); logf("service stopped"); report(SERVICE_STOPPED);
 }
 int serviceMain() { SERVICE_TABLE_ENTRYW t[] = {{(LPWSTR)SVC, svcMain}, {nullptr, nullptr}}; return StartServiceCtrlDispatcherW(t) ? 0 : 1; }
 
@@ -69,6 +87,15 @@ bool serviceRunning() { Sc m{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT
 static void stopSvc(SC_HANDLE s) {
   SERVICE_STATUS st; ControlService(s, SERVICE_CONTROL_STOP, &st);
   for (int i = 0; i < 150 && QueryServiceStatus(s, &st) && st.dwCurrentState != SERVICE_STOPPED; i++) Sleep(100);
+}
+int restartUpdated() {
+  logOpen(dataDir() + L"\\log.txt");
+  Sc m{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)}; Sc s{m ? OpenServiceW(m, SVC, SERVICE_ALL_ACCESS) : nullptr}; if (!s) return 1;
+  auto healthy = [&] { StartServiceW(s, 0, nullptr); for (int i = 0; i < 20; i++) { Sleep(1000); if (i > 6 && serviceRunning()) return true; } return false; };
+  stopSvc(s); if (healthy()) return 0;
+  logf("the new version did not start; going back"); stopSvc(s);
+  std::wstring e = selfPath(); MoveFileExW(e.c_str(), (e + L".bad").c_str(), MOVEFILE_REPLACE_EXISTING); MoveFileExW((e + L".old").c_str(), e.c_str(), MOVEFILE_REPLACE_EXISTING); StartServiceW(s, 0, nullptr);
+  return 1;
 }
 static void run(const std::wstring& args) {     // netsh, by full path and without a window
   wchar_t sys[MAX_PATH]; GetSystemDirectoryW(sys, MAX_PATH);
@@ -129,9 +156,9 @@ void hostRemove() {
   Sc m{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS)}; Sc s{m ? OpenServiceW(m, SVC, SERVICE_ALL_ACCESS) : nullptr};
   if (s) { stopSvc(s); DeleteService(s); }
   run(L"advfirewall firewall delete rule name=\"KaruDesk\"");
-  DeleteFileW(keyPath().c_str()); DeleteFileW((dataDir() + L"\\log.txt").c_str()); DeleteFileW((dataDir() + L"\\log.txt.old").c_str()); RemoveDirectoryW(dataDir().c_str());
+  DeleteFileW(keyPath().c_str()); DeleteFileW((dataDir() + L"\\KaruDesk-new.exe").c_str()); DeleteFileW((dataDir() + L"\\log.txt").c_str()); DeleteFileW((dataDir() + L"\\log.txt.old").c_str()); RemoveDirectoryW(dataDir().c_str());
   RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\KaruDesk");
-  std::wstring e = installedExe(), d = e.substr(0, e.rfind(L'\\'));
+  std::wstring e = installedExe(), d = e.substr(0, e.rfind(L'\\')); DeleteFileW((e + L".old").c_str()); DeleteFileW((e + L".bad").c_str());
   if (!DeleteFileW(e.c_str())) MoveFileExW(e.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
   if (!RemoveDirectoryW(d.c_str())) MoveFileExW(d.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
 }

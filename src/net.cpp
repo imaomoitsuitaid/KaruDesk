@@ -157,6 +157,8 @@ Cands Session::gather() {
 #ifdef KARU_TEST
   if (p4) { uint8_t lo[4] = {127, 0, 0, 1}; add(mk4(lo, p4)); }
 #endif
+  // Tailscale (100.64.0.0/10) is the way around networks that block direct UDP, so it must never fall off the end
+  std::stable_partition(c.begin() + pub, c.end(), [](const Addr& a) { if (a.v6()) return false; auto ip = (const uint8_t*)&((const sockaddr_in*)&a.s)->sin_addr; return ip[0] == 100 && (ip[1] & 0xc0) == 64; });
   if (c.size() > 20) c.resize(20);
   logf("gather: %d public, %d total, %u ms", (int)pub, (int)c.size(), nowMs() - t0);
   return c;
@@ -173,8 +175,8 @@ void Session::start(const Key& psk, const Key& shared, const Bytes& cp, const By
   t0_ = lastRx_ = nowMs();
   th_ = std::thread([this] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST); loop(); });
 }
-void Session::stop(bool bye) {
-  if (bye && state_ == 1) for (int i = 0; i < 3; i++) send(BYE, nullptr, 0);
+void Session::stop(bool bye, uint8_t why) {
+  if (bye && state_ == 1) for (int i = 0; i < 3; i++) send(BYE, &why, 1);
   stop_ = true;
   if (th_.joinable() && th_.get_id() != std::this_thread::get_id()) th_.join();
 }
@@ -290,7 +292,7 @@ void Session::handle(const Addr& from, const uint8_t* p, size_t n) {
     Lock l(relM_);
     while (!out_.empty() && outBase_ < next) { out_.pop_front(); outBase_++; }
     for (int i = 0; i < 64; i++) if (sack >> i & 1) { uint32_t q = next + 1 + i; if (q >= outBase_ && q - outBase_ < out_.size()) out_[q - outBase_].acked = true; }
-  } else if (ty == BYE) { bye = true; state_ = 2; }
+  } else if (ty == BYE) { bye = r.get<uint8_t>() == 1; state_ = 2; }
   else if (onPkt) onPkt(ty, r.p, r.n);
 }
 

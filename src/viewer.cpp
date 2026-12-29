@@ -2,14 +2,14 @@
 #include <windowsx.h>
 
 namespace {
-enum { WM_APP_STATE = WM_APP + 1, WM_APP_MSG, WM_APP_SHOW, ID_FULL = 100, ID_MON, ID_QUIT };
+enum { WM_APP_STATE = WM_APP + 1, WM_APP_MSG, WM_APP_SHOW, ID_FULL = 100, ID_MON, ID_QUIT, ID_SOUND, ID_MON1 = 120 };
 struct View {
-  HWND w = nullptr, canvas = nullptr; Client* c = nullptr; HMENU menu = nullptr; HHOOK hook = nullptr;
+  HWND w = nullptr, canvas = nullptr, bar = nullptr; uint32_t topSince = 0, barUntil = 0; Client* c = nullptr; HMENU menu = nullptr; HHOOK hook = nullptr;
   std::wstring state = L"準備しています…"; bool ended = false;
   HCURSOR cur = nullptr; bool curVis = true, made = false;
   std::atomic<uint32_t> pic{0};                      // picture size w<<16|h
   int mons = 1, mon = 0; bool hwEnc = true;
-  bool full = false; WINDOWPLACEMENT wp{sizeof(WINDOWPLACEMENT)};
+  bool full = false, sound = true; WINDOWPLACEMENT wp{sizeof(WINDOWPLACEMENT)};
   int buttons = 0; bool rel = false; POINT anchor{}; double relX = 0, relY = 0;
   std::atomic<uint32_t> pos{0}, seq{0}; std::atomic<bool> moved{false}; std::atomic<uint32_t> lastMove{0};
   std::set<uint32_t> down; std::wstring clip;
@@ -79,6 +79,36 @@ void fullscreen() {
 }
 void nextMon() { if (v.mons > 1) v.c->sendMsg({M_MONITOR, (uint8_t)((v.mon + 1) % v.mons)}); }
 
+// The strip of buttons that comes down in full screen when the mouse rests at the top edge
+void barBuild() {
+  while (HWND c = GetWindow(v.bar, GW_CHILD)) DestroyWindow(c);
+  int d = GetDpiForWindow(v.w), x = 6, H = MulDiv(30, d, 96), y = 6; auto px = [&](int n) { return MulDiv(n, d, 96); };
+  static HFONT f = nullptr; if (f) DeleteObject(f);
+  f = CreateFontW(-px(14), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Yu Gothic UI");
+  auto add = [&](const wchar_t* t, int id, int w) { HWND b = CreateWindowExW(0, L"BUTTON", t, WS_CHILD | WS_VISIBLE, x, y, px(w), H, v.bar, (HMENU)(INT_PTR)id, nullptr, nullptr); SendMessageW(b, WM_SETFONT, (WPARAM)f, TRUE); x += px(w) + 6; };
+  add(L"全画面をやめる", ID_FULL, 130);
+  if (v.mons > 1) for (int i = 0; i < v.mons && i < 9; i++) { wchar_t t[32]; wsprintfW(t, i == v.mon ? L"●画面 %d" : L"画面 %d", i + 1); add(t, ID_MON1 + i, 78); }
+  add(v.sound ? L"音を消す" : L"音を出す", ID_SOUND, 90); add(L"切断", ID_QUIT, 70);
+  RECT r; GetWindowRect(v.w, &r); SetWindowPos(v.bar, HWND_TOPMOST, (r.left + r.right - x) / 2, r.top, x, H + 12, SWP_NOACTIVATE);
+}
+void barShow(uint32_t ms) { if (!v.full) return; barBuild(); ShowWindow(v.bar, SW_SHOWNOACTIVATE); v.barUntil = nowMs() + ms; }
+void barTick() {
+  if (!v.full) { ShowWindow(v.bar, SW_HIDE); return; }
+  POINT p; GetCursorPos(&p); RECT r, b; GetWindowRect(v.w, &r); GetWindowRect(v.bar, &b); uint32_t t = nowMs();
+  if (IsWindowVisible(v.bar)) { if (PtInRect(&b, p)) v.barUntil = std::max(v.barUntil, t + 400); else if ((int32_t)(t - v.barUntil) > 0) ShowWindow(v.bar, SW_HIDE); return; }
+  if (p.y <= r.top + 1 && p.x >= r.left && p.x < r.right && !v.buttons && GetForegroundWindow() == v.w) { if (!v.topSince) v.topSince = t; else if (t - v.topSince > 350) { v.topSince = 0; barShow(1200); } } else v.topSince = 0;
+}
+LRESULT CALLBACK barProc2(HWND h, UINT m, WPARAM w, LPARAM l) {
+  if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+  if (m == WM_COMMAND) { ShowWindow(h, SW_HIDE); PostMessageW(v.w, WM_COMMAND, LOWORD(w), 0); return 0; }
+  return DefWindowProcW(h, m, w, l);
+}
+void monMenu() {      // one entry per screen of the other PC
+  for (int i = 0; i < 9; i++) DeleteMenu(v.menu, ID_MON1 + i, MF_BYCOMMAND);
+  if (v.mons > 1) for (int i = 0; i < v.mons && i < 9; i++) { wchar_t t[48]; wsprintfW(t, i == v.mon ? L"●画面%d" : L"画面%d (…+%d)", i + 1, i + 1); InsertMenuW(v.menu, ID_SOUND, MF_BYCOMMAND | MF_STRING, ID_MON1 + i, t); }
+  if (!v.full) DrawMenuBar(v.w);
+}
+
 LRESULT CALLBACK keyHook(int code, WPARAM wp, LPARAM lp) {
   auto k = (KBDLLHOOKSTRUCT*)lp;
   if (code != HC_ACTION || GetForegroundWindow() != v.w || !v.c->up() || k->scanCode > 0xFF || k->vkCode == VK_PACKET || GetMenuState(v.menu, 0, MF_BYPOSITION) & MF_HILITE)
@@ -86,8 +116,8 @@ LRESULT CALLBACK keyHook(int code, WPARAM wp, LPARAM lp) {
   bool up = k->flags & LLKHF_UP, ext = k->flags & LLKHF_EXTENDED; uint32_t vk = k->vkCode;
   if (up) v.down.erase(vk); else v.down.insert(vk);
   auto has = [](std::initializer_list<uint32_t> l) { for (uint32_t x : l) if (v.down.count(x)) return true; return false; };
-  if (!up && has({VK_LCONTROL, VK_RCONTROL}) && has({VK_LMENU, VK_RMENU}) && has({VK_LSHIFT, VK_RSHIFT}) && (vk == 'F' || vk == 'M' || vk == 'Q')) {
-    release(); PostMessageW(v.w, WM_COMMAND, vk == 'F' ? ID_FULL : vk == 'M' ? ID_MON : ID_QUIT, 0); return 1;
+  if (!up && has({VK_LCONTROL, VK_RCONTROL}) && has({VK_LMENU, VK_RMENU}) && has({VK_LSHIFT, VK_RSHIFT}) && (vk == 'F' || vk == 'M' || vk == 'Q' || vk == 'S' || (vk >= '1' && vk <= '9'))) {
+    release(); PostMessageW(v.w, WM_COMMAND, vk == 'F' ? ID_FULL : vk == 'M' ? ID_MON : vk == 'S' ? ID_SOUND : vk == 'Q' ? ID_QUIT : ID_MON1 + (int)vk - '1', 0); return 1;
   }
   uint16_t s = (uint16_t)k->scanCode; uint8_t f = up ? 1 : 0;
   if (vk == VK_PAUSE) { s = VK_PAUSE; f |= 4; }
@@ -164,9 +194,15 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE) release(); return 0;
     case WM_CLIPBOARDUPDATE: { std::wstring s; if (v.c->up() && GetClipboardOwner() != h && clipGet(h, s) && s != v.clip) { v.clip = s; v.c->sendMsg(clipMsg(s)); } return 0; }
     case WM_COMMAND:
-      if (LOWORD(w) == ID_FULL) fullscreen(); else if (LOWORD(w) == ID_MON) nextMon(); else if (LOWORD(w) == ID_QUIT) DestroyWindow(h);
+      if (LOWORD(w) == ID_FULL) { fullscreen(); barShow(3000); if (!v.full) ShowWindow(v.bar, SW_HIDE); }
+      else if (LOWORD(w) >= ID_MON1 && LOWORD(w) < ID_MON1 + 9) { if (LOWORD(w) - ID_MON1 < v.mons) v.c->sendMsg({M_MONITOR, (uint8_t)(LOWORD(w) - ID_MON1)}); }
+      else if (LOWORD(w) == ID_MON) nextMon(); else if (LOWORD(w) == ID_SOUND) {
+        v.sound = !v.sound; v.c->setAudio(v.sound);
+        ModifyMenuW(v.menu, ID_SOUND, MF_BYCOMMAND | MF_STRING, ID_SOUND, v.sound ? L"音を消す (…+S)" : L"音を出す (…+S)"); if (!v.full) DrawMenuBar(h);
+      } else if (LOWORD(w) == ID_QUIT) DestroyWindow(h);
       return 0;
     case WM_TIMER: {
+      if (w == 2) { barTick(); return 0; }
       static uint32_t last = nowMs(); uint32_t t = nowMs(), dt = std::max<uint32_t>(1, t - last); last = t;
       if (v.pic && v.c->up()) {
         Stats s = v.c->takeStats(); wchar_t b[256]; uint32_t mb = (uint32_t)((uint64_t)s.bytes * 80 / dt);     // 0.1 Mbps units... bytes*8/dt = kbps
@@ -185,7 +221,7 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       std::unique_ptr<Bytes> b((Bytes*)l); Rd r(*b); uint8_t t = r.get<uint8_t>();
       if (t == M_CURSOR) onCursorMsg(r);
       else if (t == M_CLIP && r.n % 2 == 0) { v.clip.assign((const wchar_t*)r.p, r.n / 2); clipSet(h, v.clip); }
-      else if (t == M_VIDEOINFO) { r.get<uint32_t>(); v.mons = r.get<uint8_t>(); v.mon = r.get<uint8_t>(); v.hwEnc = r.get<uint8_t>(); EnableMenuItem(v.menu, ID_MON, v.mons > 1 ? MF_ENABLED : MF_GRAYED); if (!v.full) DrawMenuBar(h); }
+      else if (t == M_VIDEOINFO) { r.get<uint32_t>(); v.mons = r.get<uint8_t>(); v.mon = r.get<uint8_t>(); v.hwEnc = r.get<uint8_t>(); monMenu(); }
       else if (t == M_STATUS) { uint8_t c = r.get<uint8_t>(); if (c) SendMessageW(h, WM_APP_STATE, 0, (LPARAM) new std::wstring(c == 1 ? L"つながりましたが、相手のPCに映っている画面がありません。\nモニターの電源を確かめてください。" : L"つながりましたが、相手のPCで画面を圧縮できません。")); }
       return 0;
     }
@@ -200,12 +236,14 @@ int runViewer(HINSTANCE inst, const Key& psk, std::vector<std::string> brokers) 
   WNDCLASSW k{}; k.style = CS_DBLCLKS; k.lpfnWndProc = proc; k.hInstance = inst; k.lpszClassName = L"KaruDeskView"; k.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1)); RegisterClassW(&k);
   WNDCLASSW q{}; q.lpfnWndProc = canvasProc; q.hInstance = inst; q.lpszClassName = L"KaruDeskCanvas"; RegisterClassW(&q);
   v.menu = CreateMenu();
-  AppendMenuW(v.menu, MF_STRING, ID_FULL, L"全画面 (Ctrl+Alt+Shift+F)"); AppendMenuW(v.menu, MF_STRING | MF_GRAYED, ID_MON, L"次のモニター (…+M)"); AppendMenuW(v.menu, MF_STRING, ID_QUIT, L"切断 (…+Q)");
+  AppendMenuW(v.menu, MF_STRING, ID_FULL, L"全画面 (Ctrl+Alt+Shift+F)"); AppendMenuW(v.menu, MF_STRING, ID_SOUND, L"音を消す (…+S)"); AppendMenuW(v.menu, MF_STRING, ID_QUIT, L"切断 (…+Q)");
   RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0); int W = (wa.right - wa.left) * 9 / 10, H = (wa.bottom - wa.top) * 9 / 10;
   v.w = CreateWindowExW(0, k.lpszClassName, L"KaruDesk", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, wa.left + (wa.right - wa.left - W) / 2, wa.top + (wa.bottom - wa.top - H) / 2, W, H, nullptr, v.menu, inst, nullptr);
   RECT r; GetClientRect(v.w, &r);
   v.canvas = CreateWindowExW(WS_EX_NOPARENTNOTIFY, q.lpszClassName, L"", WS_CHILD, 0, 0, r.right, r.bottom, v.w, nullptr, inst, nullptr);
   AddClipboardFormatListener(v.w); SetTimer(v.w, 1, 1000, nullptr);
+  WNDCLASSW bk{}; bk.lpfnWndProc = barProc2; bk.hInstance = inst; bk.lpszClassName = L"KaruDeskTop"; bk.hbrBackground = CreateSolidBrush(RGB(32, 32, 36)); bk.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW); RegisterClassW(&bk);
+  v.bar = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, bk.lpszClassName, L"", WS_POPUP, 0, 0, 10, 10, v.w, nullptr, inst, nullptr); SetTimer(v.w, 2, 60, nullptr);
   ShowWindow(v.w, SW_SHOW);
   v.hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyHook, inst, 0);
   c.onState = [](const std::wstring& s) { PostMessageW(v.w, WM_APP_STATE, 0, (LPARAM) new std::wstring(s)); };

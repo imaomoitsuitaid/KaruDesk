@@ -1,4 +1,5 @@
 #pragma once
+#include "audio.h"
 #include "handshake.h"
 #include "media.h"
 #include "signal.h"
@@ -16,6 +17,9 @@ public:
   void sendMsg(const Bytes& m) { Lock l(sM_); if (s_ && s_->connected()) s_->sendMsg(m); }
   void sendPkt(Pkt t, const Bytes& b) { Lock l(sM_); if (s_ && s_->connected()) s_->send(t, b.data(), b.size()); }
   void setView(int w, int h) { view_ = (uint32_t)w << 16 | (uint32_t)h; sendView(); }
+  void setAudio(bool on) { audioOn_ = on; sendMsg({M_AUDIO, (uint8_t)on}); }
+  bool playAudio = true;                          // false: receive only (tests)
+  std::function<void(const int16_t*, uint32_t)> onSound;
   Stats takeStats();
   bool up() const { return up_; }
   void kick() { q_.set(); }                       // repaint
@@ -33,7 +37,7 @@ private:
   std::mutex sM_; std::shared_ptr<Session> s_; std::unique_ptr<VideoRx> rx_;
   std::mutex qM_; std::deque<Frame> fq_; Event q_; std::atomic<bool> flush_{false};
   std::atomic<bool> stop_{false}, up_{false}, needKey_{false}; Event stopEv_; std::thread th_, dec_;
-  std::atomic<uint32_t> view_{0};
+  std::atomic<uint32_t> view_{0}; std::atomic<bool> audioOn_{true};
   std::mutex stM_; Stats st_;
 };
 
