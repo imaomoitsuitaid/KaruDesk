@@ -35,20 +35,20 @@ jobs:
         shell: pwsh
   release:         # reaches the user's PCs by itself, so only when asked for by name
     needs: [test, survive]
-    if: contains(github.event.head_commit.message, '[release]')
+    if: contains(github.event.head_commit.message, '[release]') || contains(github.event.head_commit.message, '[preview]')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { name: exe, path: out }
-      - env: { GH_TOKEN: "${{ github.token }}" }
+      - env: { GH_TOKEN: "${{ github.token }}", PRE: "${{ contains(github.event.head_commit.message, '[preview]') && '-preview' || '' }}" }
         run: |
-          v=v$(cat VERSION)
+          v=v$(cat VERSION)$PRE      # previews are never picked up by the automatic update
           gh release view "$v" >/dev/null 2>&1 && { echo "$v is already out"; exit 0; }
-          gh release create "$v" out/KaruDesk.exe out/karutest.exe --title "KaruDesk $v" --notes-file CHANGES.md --target "$GITHUB_SHA"
+          gh release create "$v" out/KaruDesk.exe out/karutest.exe --title "KaruDesk $v" --notes-file CHANGES.md ${PRE:+--prerelease} --target "$GITHUB_SHA"
   update:          # an older installed copy must bring itself to the release
     needs: release
-    if: ${{ !github.event.repository.private }}
+    if: ${{ contains(github.event.head_commit.message, '[release]') }}
     runs-on: windows-2022
     timeout-minutes: 10
     strategy: { fail-fast: false, matrix: { from: [old, v1.1.1] } }

@@ -283,7 +283,7 @@ void HostSession::capture() {
       }
       if (!gdiOn || nowMs() - lastDx > dxRetry) {
         lastDx = nowMs();
-        if (!open()) { drop(); if (!failSince) failSince = nowMs() | 1; if (!gdiOn && nowMs() - failSince > 2500) { gdiOn = gdiOpen(); if (!gdiOn) failSince = nowMs() | 1; } }
+        if (!open()) { drop(); if (!failSince) failSince = nowMs() | 1; if (!gdiOn && (int32_t)(nowMs() - failSince) > 2500) { gdiOn = gdiOpen(); if (!gdiOn) failSince = nowMs() | 1; } }
         else { if (gdiOn) { gdiOn = false; genc.close(); gdi.close(); failSince = 0; } if (!failSince) failSince = nowMs() | 1; }      // cleared by the first picture
       }
       if (!dup) {
@@ -299,7 +299,7 @@ void HostSession::capture() {
         continue;
       }
     }
-    if (failSince && nowMs() - failSince > 2500) {      // it opened, but no picture comes out of it
+    if (failSince && (int32_t)(nowMs() - failSince) > 2500) {      // it opened, but no picture comes out of it
       drop(); lastDx = nowMs(); dxRetry = 600000; gdiOn = gdiOpen(); failSince = nowMs() | 1; if (!gdiOn) { dxRetry = 10000; Sleep(150); } continue;
     }
     cursor();
