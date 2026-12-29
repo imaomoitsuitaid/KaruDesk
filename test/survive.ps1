@@ -9,9 +9,13 @@ function Check($what) {        # 12: connected and saw a picture
   $w = [Diagnostics.Stopwatch]::StartNew(); $p = Start-Process $g '--self-check' -PassThru; $null = $p.Handle; $p.WaitForExit(90000) | Out-Null
   $r = $p.ExitCode; $line = "$what -> self-check $r, version $(Ver $exe), $([int]$w.Elapsed.TotalSeconds) s"; $line; "::notice::$line"; if ($r -ne 12 -or (Ver $exe) -ne $want) { $script:bad += $what }
 }
-Start-Process (Resolve-Path out/KaruDesk.exe).Path '--host-install' -Wait; Start-Sleep 15
+# the way v1.1.1 (no guard yet) brings this version in
+Invoke-WebRequest https://github.com/imaomoitsuitaid/KaruDesk/releases/download/v1.1.1/KaruDesk.exe -OutFile out/v111.exe
+Start-Process (Resolve-Path out/v111.exe).Path '--host-install' -Wait; Start-Sleep 5; "before: $(Ver $exe)"
+Move-Item $exe "$exe.old" -Force; Copy-Item out/KaruDesk.exe $exe; Start-Process $exe '--restart-updated' -Wait; Start-Sleep 15
+if (-not (Test-Path $g)) { $bad += 'no guard after updating from v1.1.1' }
 if (-not (Get-ScheduledTask KaruDeskGuard -ErrorAction SilentlyContinue)) { $bad += 'no scheduled task' } else { Get-ScheduledTask KaruDeskGuard | ForEach-Object { $_.Principal.UserId; $_.Triggers | Format-List | Out-String } }
-Check 'freshly installed'
+Check 'updated from v1.1.1'
 
 $a = Agent; [K.N]::NtSuspendProcess((Get-Process -Id $a.ProcessId).Handle) | Out-Null; Start-Sleep 50
 if ((Agent).ProcessId -eq $a.ProcessId) { $bad += 'a frozen agent was not replaced' }; Check 'frozen agent'

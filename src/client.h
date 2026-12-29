@@ -17,9 +17,10 @@ public:
   void sendMsg(const Bytes& m) { Lock l(sM_); if (s_ && s_->connected()) s_->sendMsg(m); }
   void sendPkt(Pkt t, const Bytes& b) { Lock l(sM_); if (s_ && s_->connected()) s_->send(t, b.data(), b.size()); }
   void setView(int w, int h) { view_ = (uint32_t)w << 16 | (uint32_t)h; sendView(); }
-  void setAudio(bool on) { audioOn_ = on; sendMsg({M_AUDIO, (uint8_t)on}); }
+  void setAudio(bool on) { audioOn_ = on; sendMsg({M_AUDIO, (uint8_t)on, 1 /* understands doubled packets */}); }
   bool playAudio = true;                          // false: receive only (tests)
   std::function<void(const int16_t*, uint32_t)> onSound;
+  std::function<void(const float*, uint32_t, uint32_t, double)> onHeard;      // tests: replaces the speaker
   Stats takeStats();
   std::atomic<bool> relay{false};                 // a relay has answered: the internet works
   bool up() const { return up_; }

@@ -116,8 +116,9 @@ public:
       else if (t == M_MONITOR) monReq_ = r.get<uint8_t>();
       else if (t == M_VIEW) { UINT w = r.get<uint16_t>(), h = r.get<uint16_t>(); if (r.ok && w >= 320 && h >= 200) view_ = w << 16 | h; }
       else if (t == M_AUDIO) {
-        bool on = r.get<uint8_t>(); Lock l(auM_);
+        bool on = r.get<uint8_t>(), two = r.n && r.get<uint8_t>() == 1; Lock l(auM_);
         if (!on) audio_.reset(); else if (!audio_) audio_ = std::make_unique<AudioTx>([this](const Bytes& b) { net.send(AUDIO, b.data(), b.size()); });
+        if (audio_) audio_->twice = two;
       }
       else if (t == M_VERSION) { if (gAskUpdate && newer(std::string((const char*)r.p, r.n), KARU_VER)) SetEvent(gAskUpdate); }
       else if (t == M_RELEASE) inj_->release();
@@ -207,7 +208,7 @@ void HostSession::capture() {
   UINT w = 0, h = 0, ew = 0, eh = 0; int monitor = 0; uint32_t usedView = 0, frameId = 0; auto rot = D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY;
   bool have = false, held = false; int refine = 0, encFails = 0; double lastEnc = 0; uint32_t capTs = 0, lastWake = 0;
 
-  GdiGrab gdi; Encoder genc; bool gdiOn = false; uint32_t gdiView = 0, failSince = 0, lastDx = 0; int gdiMon = 0;
+  GdiGrab gdi; Encoder genc; bool gdiOn = false; uint32_t gdiView = 0, failSince = 0, lastDx = 0, dxRetry = 10000; int gdiMon = 0;
   auto send = [this, &frameId](Bytes&& d, bool key, uint32_t ts) {
     Frame f; f.id = ++frameId; f.key = key; f.ts = ts; f.d.resize(4 + d.size());
     memcpy(f.d.data(), &ts, 4); memcpy(f.d.data() + 4, d.data(), d.size());
@@ -280,10 +281,10 @@ void HostSession::capture() {
         lastWake = nowMs(); SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
         INPUT i[2]{}; i[0].type = i[1].type = INPUT_MOUSE; i[0].mi.dx = 1; i[1].mi.dx = -1; i[0].mi.dwFlags = i[1].mi.dwFlags = MOUSEEVENTF_MOVE; SendInput(2, i, sizeof(INPUT));
       }
-      if (!gdiOn || nowMs() - lastDx > 10000) {
+      if (!gdiOn || nowMs() - lastDx > dxRetry) {
         lastDx = nowMs();
         if (!open()) { drop(); if (!failSince) failSince = nowMs() | 1; if (!gdiOn && nowMs() - failSince > 2500) { gdiOn = gdiOpen(); if (!gdiOn) failSince = nowMs() | 1; } }
-        else if (gdiOn) { gdiOn = false; genc.close(); gdi.close(); }
+        else { if (gdiOn) { gdiOn = false; genc.close(); gdi.close(); failSince = 0; } if (!failSince) failSince = nowMs() | 1; }      // cleared by the first picture
       }
       if (!dup) {
         if (!gdiOn) { Sleep(150); continue; }
@@ -297,13 +298,15 @@ void HostSession::capture() {
         if (!genc.encodeCpu(gdi.yuv.data(), key, nowMs())) gdiOn = gdiOpen();
         continue;
       }
-      failSince = 0;
+    }
+    if (failSince && nowMs() - failSince > 2500) {      // it opened, but no picture comes out of it
+      drop(); lastDx = nowMs(); dxRetry = 600000; gdiOn = gdiOpen(); failSince = nowMs() | 1; if (!gdiOn) { dxRetry = 10000; Sleep(150); } continue;
     }
     cursor();
     double t = nowUs();
     // Frame gate: 60 fps, and never pile up behind the network. The duplication merges what we skip.
     bool gate = t - lastEnc >= 15000 && tx_->backlog() < std::max<size_t>(tx_->bitrate() / 8 / 30, 12000);
-    if (!gate) { Sleep(1); continue; }
+    if (!gate) { if (failSince) failSince = nowMs() | 1; Sleep(1); continue; }
     DXGI_OUTDUPL_FRAME_INFO fi{}; ComPtr<IDXGIResource> res;
     bool idle = !(have && (refine > 0 || wantKey_));
     HRESULT r = dup->AcquireNextFrame(idle ? 16 : 1, &fi, &res);
@@ -325,7 +328,7 @@ void HostSession::capture() {
     bool key = wantKey_.exchange(false);
     if (!fresh) { refine--; capTs = nowMs(); }
     if (!enc.encode(dst.Get(), key, capTs)) { logf("encoder restart"); ew = 0; drop(); Sleep(100); continue; }
-    lastEnc = t; encFails = 0;
+    lastEnc = t; encFails = 0; failSince = 0; dxRetry = 10000;
   }
   enc.close(); genc.close();
   drop();

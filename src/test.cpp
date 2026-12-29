@@ -86,16 +86,17 @@ static void pairing(const std::string& url) {
 static void jitter() {
   printf("-- sound: jitter buffer\n");
   // a ramp-free sine sent as 5 ms packets that arrive late, shuffled, or not at all; read in 10 ms bites
-  for (int loss : {0, 5}) for (int drift : {0, 300}) {
-    Jitter j; std::multimap<double, uint32_t> net; auto sample = [](uint64_t i) { return (int16_t)(8000 * sin(i * 0.0576)); }; int lost = 0;
-    for (uint32_t s = 1; s <= 6000; s++) { double t = s * 5.0 * (1 - drift * 1e-6) + 20 + rand() % 12; if (rand() % 100 < loss) { lost++; if (rand() % 100 < 90) net.emplace(t + 25, s); } else net.emplace(t, s); }
-    std::vector<int16_t> o(960); int jumps = 0, zero = 0, total = 0; int prev = 0; bool started = false;
+  for (int loss : {0, 5}) for (int drift : {0, 300, -300}) for (int wob : {4, 25}) {
+    Jitter j; j.setBlock(10); std::multimap<double, uint32_t> net; auto sample = [](uint64_t i) { return (int16_t)(8000 * sin(i * 0.0576)); }; int lost = 0;
+    for (uint32_t s = 1; s <= 6000; s++) { double t = s * 5.0 * (1 - drift * 1e-6) + 20 + (s & 1) * 5 + rand() % (wob + 1); auto go = [&](double at) { if (rand() % 100 < loss) return false; net.emplace(at, s); return true; }; bool a = go(t), b = go(t + 10 + rand() % 3); if (!a) lost++; (void)b; }      // two copies, in pairs as the capture delivers them
+    std::vector<int16_t> o(960); double held = 0, acc = 0; int cnt = 0; int jumps = 0, zero = 0, total = 0; int prev = 0; bool started = false;
     for (double t = 0; t < 30000; t += 10) {
-      while (!net.empty() && net.begin()->first <= t) { uint32_t s = net.begin()->second; int16_t d[480]; for (int i = 0; i < 240; i++) d[i * 2] = d[i * 2 + 1] = sample((uint64_t)s * 240 + i); j.put(s, d); net.erase(net.begin()); }
-      j.read(o.data(), 480);
-      for (int i = 0; i < 480; i++) { int x = o[i * 2]; started |= x != 0; if (started) { total++; zero += x == 0 && prev == 0; jumps += abs(x - prev) > 1500; } prev = x; }
+      while (!net.empty() && net.begin()->first <= t) { uint32_t s = net.begin()->second; int16_t d[480]; for (int i = 0; i < 240; i++) d[i * 2] = d[i * 2 + 1] = sample((uint64_t)s * 240 + i); j.put(s, d, net.begin()->first); net.erase(net.begin()); }
+      acc += 480 * (1 + j.trim()); int n = (int)acc; acc -= n; j.read(o.data(), n, t); if (t > 10000) { held += j.delay(); cnt++; }
+      for (int i = 0; i < n; i++) { int x = o[i * 2]; started |= x != 0; if (started) { total++; zero += x == 0 && prev == 0; jumps += abs(x - prev) > 1500; } prev = x; }
     }
-    printf("   loss %d%%, drift %d ppm: %d lost, %u hidden, ran dry %u, %d clicks, %.2f%% gaps, holds %u ms\n", loss, drift, lost, j.hidden, j.dry, jumps, 100.0 * zero / total, j.target() * 5);
+    printf("   loss %d%%, drift %d ppm, wobble %d ms: %d lost, %u hidden, ran dry %u, %d clicks, %.2f%% gaps, delay %.0f ms\n", loss, drift, wob, lost, j.hidden, j.dry, jumps, 100.0 * zero / total, held / cnt);
+    CHECK(held / cnt < wob + 32);
     CHECK(total > 29 * 48000 && zero < total / 200 && j.dry < 4 && jumps <= (int)(j.hidden * 2 + j.dry * 2));
   }
 }
@@ -186,6 +187,15 @@ int wmain(int n, wchar_t** a) {
     if (all || p == "strangers") strangers();
     if (all || p == "jitter") jitter(); }
   else if (cmd == "view") { Key k; if (!codeToKey(arg(2), k)) return 2; for (int i = 3; i < n; i++) br.push_back(arg(i)); return runViewer(GetModuleHandleW(nullptr), k, br); }
+  else if (cmd == "lag") {           // sound delay inside one PC: from one program's speaker output to ours
+    Key k = hmac("lag", 3, newCode().data(), 25); HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr); std::thread h([&] { runHost(k, stop, br, false); });
+    std::mutex m; std::vector<double> out, in; double hush = 0; Client c(k, br); c.setView(640, 360);
+    c.onHeard = [&](const float* d, uint32_t n, uint32_t rate, double q) { double t = nowUs() / 1000 + q; Lock l(m); for (uint32_t i = 0; i < n; i++) if (std::fabs(d[i * 2]) > 0.0008f) { double x = t + i * 1000.0 / rate; if (x - hush > 200) in.push_back(x); hush = x; } };
+    c.start(); for (int i = 0; i < 300 && !c.up(); i++) Sleep(100); CHECK(c.up()); Sleep(1000);
+    blips(atoi(arg(2).c_str()), [&](double t) { Lock l(m); out.push_back(t); }); Sleep(500); c.stop(); SetEvent(stop); h.join();
+    std::vector<double> lag; for (double a : out) for (double b : in) if (b > a && b - a < 400) { lag.push_back(b - a); break; }
+    std::sort(lag.begin(), lag.end()); CHECK(lag.size() > 3); if (lag.size() > 3) printf("sound lag: %zu blips, median %.0f ms, %.0f to %.0f\n", lag.size(), lag[lag.size() / 2], lag[lag.size() / 10], lag[lag.size() * 9 / 10]);
+  }
   else if (cmd == "latest") { Release r; CHECK(latestRelease(r)); wchar_t t[MAX_PATH]; GetTempPathW(MAX_PATH, t); std::wstring f = std::wstring(t) + L"karu-latest.exe"; CHECK(downloadRelease(r, f)); printf("   v%s\n", r.version.c_str()); r.sha256[0] = r.sha256[0] == '0' ? '1' : '0'; CHECK(!downloadRelease(r, f)); DeleteFileW(f.c_str()); }
   else if (cmd == "pair") pairing(arg(2));
   else if (cmd == "codec") codec();
