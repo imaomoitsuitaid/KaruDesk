@@ -2,9 +2,9 @@
 #include <windowsx.h>
 
 namespace {
-enum { WM_APP_STATE = WM_APP + 1, WM_APP_MSG, WM_APP_SHOW, ID_FULL = 100, ID_MON, ID_QUIT, ID_SOUND, ID_MON1 = 120 };
+enum { WM_APP_STATE = WM_APP + 1, WM_APP_MSG, WM_APP_SHOW, WM_APP_ENDED, ID_FULL = 100, ID_MON, ID_QUIT, ID_SOUND, ID_RETRY, ID_MON1 = 120 };
 struct View {
-  HWND w = nullptr, canvas = nullptr, bar = nullptr; uint32_t topSince = 0, barUntil = 0; Client* c = nullptr; HMENU menu = nullptr; HHOOK hook = nullptr;
+  HWND w = nullptr, canvas = nullptr, bar = nullptr, shut = nullptr, again = nullptr; uint32_t gone = 0, since = 0; bool late = false, wantFull = false; uint32_t topSince = 0, barUntil = 0; Client* c = nullptr; HMENU menu = nullptr; HHOOK hook = nullptr;
   std::wstring state = L"準備しています…"; bool ended = false;
   HCURSOR cur = nullptr; bool curVis = true, made = false;
   std::atomic<uint32_t> pic{0};                      // picture size w<<16|h
@@ -144,6 +144,16 @@ void onCursorMsg(Rd& r) {
   if (was) DestroyCursor(old);
 }
 
+// While there is no picture: the message with buttons under it, so the window can always be closed with the mouse
+void idleLayout() {
+  bool idle = !IsWindowVisible(v.canvas) && !v.late; RECT r; GetClientRect(v.w, &r); int d = GetDpiForWindow(v.w); auto px = [&](int n) { return MulDiv(n, d, 96); };
+  static HFONT f = nullptr; static int fd = 0; if (fd != d) { if (f) DeleteObject(f); fd = d; f = CreateFontW(-px(15), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Yu Gothic UI"); SendMessageW(v.shut, WM_SETFONT, (WPARAM)f, TRUE); SendMessageW(v.again, WM_SETFONT, (WPARAM)f, TRUE); }
+  int W = px(170), H = px(40), y = r.bottom / 2 + px(50), x = v.ended ? r.right / 2 - W - px(6) : (r.right - W) / 2;
+  if (v.ended) MoveWindow(v.again, x + W + px(12), y, W, H, TRUE);
+  MoveWindow(v.shut, x, y, W, H, TRUE);
+  ShowWindow(v.shut, idle ? SW_SHOWNA : SW_HIDE); ShowWindow(v.again, idle && v.ended ? SW_SHOWNA : SW_HIDE);
+}
+
 LRESULT CALLBACK canvasProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   if (m == WM_NCHITTEST) return HTTRANSPARENT;
   if (m == WM_ERASEBKGND) return 1;
@@ -152,14 +162,14 @@ LRESULT CALLBACK canvasProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   switch (m) {
-    case WM_SIZE: if (v.canvas) { MoveWindow(v.canvas, 0, 0, LOWORD(l), HIWORD(l), FALSE); v.c->kick(); InvalidateRect(h, nullptr, TRUE); } return 0;
+    case WM_SIZE: if (v.canvas) { MoveWindow(v.canvas, 0, 0, LOWORD(l), HIWORD(l), FALSE); v.c->kick(); idleLayout(); InvalidateRect(h, nullptr, TRUE); } return 0;
     case WM_PAINT: {
       PAINTSTRUCT p; HDC dc = BeginPaint(h, &p); RECT r; GetClientRect(h, &r);
       if (!IsWindowVisible(v.canvas)) {
         FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
         HFONT f = CreateFontW(-MulDiv(15, GetDpiForWindow(h), 96), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Yu Gothic UI"); auto o = SelectObject(dc, f);
         SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(230, 230, 230));
-        RECT q = r; int th = DrawTextW(dc, v.state.c_str(), -1, &q, DT_CENTER | DT_CALCRECT); q = {0, (r.bottom - th) / 2, r.right, r.bottom};
+        RECT q = r; int th = DrawTextW(dc, v.state.c_str(), -1, &q, DT_CENTER | DT_CALCRECT); q = {0, std::max(0L, r.bottom / 2 + MulDiv(30, GetDpiForWindow(h), 96) - th), r.right, r.bottom};
         DrawTextW(dc, v.state.c_str(), -1, &q, DT_CENTER); SelectObject(dc, o); DeleteObject(f);
       }
       EndPaint(h, &p); return 0;
@@ -194,7 +204,8 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE) release(); return 0;
     case WM_CLIPBOARDUPDATE: { std::wstring s; if (v.c->up() && GetClipboardOwner() != h && clipGet(h, s) && s != v.clip) { v.clip = s; v.c->sendMsg(clipMsg(s)); } return 0; }
     case WM_COMMAND:
-      if (LOWORD(w) == ID_FULL) { fullscreen(); barShow(3000); if (!v.full) ShowWindow(v.bar, SW_HIDE); }
+      if (LOWORD(w) == ID_RETRY) { v.ended = false; idleLayout(); v.c->retry(); SetFocus(h); return 0; }
+      if (LOWORD(w) == ID_FULL) { v.wantFull = false; fullscreen(); barShow(3000); if (!v.full) ShowWindow(v.bar, SW_HIDE); }
       else if (LOWORD(w) >= ID_MON1 && LOWORD(w) < ID_MON1 + 9) { if (LOWORD(w) - ID_MON1 < v.mons) v.c->sendMsg({M_MONITOR, (uint8_t)(LOWORD(w) - ID_MON1)}); }
       else if (LOWORD(w) == ID_MON) nextMon(); else if (LOWORD(w) == ID_SOUND) {
         v.sound = !v.sound; v.c->setAudio(v.sound);
@@ -202,7 +213,12 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       } else if (LOWORD(w) == ID_QUIT) DestroyWindow(h);
       return 0;
     case WM_TIMER: {
-      if (w == 2) { barTick(); return 0; }
+      if (w == 2) {
+        barTick();
+        if (v.late && nowMs() - v.since > 800) { v.late = false; idleLayout(); }
+        if (v.gone && v.full && nowMs() - v.gone > 1500) { v.gone = 0; v.wantFull = true; fullscreen(); ShowWindow(v.bar, SW_HIDE); }      // a short hiccup keeps full screen
+        return 0;
+      }
       static uint32_t last = nowMs(); uint32_t t = nowMs(), dt = std::max<uint32_t>(1, t - last); last = t;
       if (v.pic && v.c->up()) {
         Stats s = v.c->takeStats(); wchar_t b[256]; uint32_t mb = (uint32_t)((uint64_t)s.bytes * 80 / dt);     // 0.1 Mbps units... bytes*8/dt = kbps
@@ -214,9 +230,15 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_DISPLAYCHANGE: { MONITORINFO mi{sizeof mi}; if (GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi)) v.c->setView(mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top); return 0; }
     case WM_APP_STATE: {
       std::unique_ptr<std::wstring> s((std::wstring*)l); if (s->empty()) return 0;
-      v.state = *s; v.pic = 0; v.buttons = 0; setRel(false); ShowWindow(v.canvas, SW_HIDE); InvalidateRect(h, nullptr, TRUE); return 0;
+      v.state = *s; v.pic = 0; v.buttons = 0; v.ended = false; setRel(false); if (IsWindowVisible(v.canvas)) { v.gone = v.since = nowMs(); v.late = true; }     // the buttons wait a moment: the hand may be in the middle of a click
+      ShowWindow(v.canvas, SW_HIDE); idleLayout(); InvalidateRect(h, nullptr, TRUE); return 0;
     }
-    case WM_APP_SHOW: ShowWindow(v.canvas, SW_SHOWNA); v.c->kick(); return 0;
+    case WM_APP_ENDED: v.ended = true; idleLayout(); return 0;
+    case WM_APP_SHOW:
+      v.gone = 0; v.late = v.ended = false; ShowWindow(v.canvas, SW_SHOWNA); idleLayout(); SetFocus(h); v.c->kick();
+      if (v.wantFull && !v.full) fullscreen();       // it was full screen before the line dropped
+      v.wantFull = false; return 0;
+    case WM_KEYDOWN: if (w == VK_ESCAPE && !v.c->up() && !v.late) DestroyWindow(h); return 0;       // while connected the hook sends keys across instead
     case WM_APP_MSG: {
       std::unique_ptr<Bytes> b((Bytes*)l); Rd r(*b); uint8_t t = r.get<uint8_t>();
       if (t == M_CURSOR) onCursorMsg(r);
@@ -241,6 +263,7 @@ int runViewer(HINSTANCE inst, const Key& psk, std::vector<std::string> brokers) 
   v.w = CreateWindowExW(0, k.lpszClassName, L"KaruDesk", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, wa.left + (wa.right - wa.left - W) / 2, wa.top + (wa.bottom - wa.top - H) / 2, W, H, nullptr, v.menu, inst, nullptr);
   RECT r; GetClientRect(v.w, &r);
   v.canvas = CreateWindowExW(WS_EX_NOPARENTNOTIFY, q.lpszClassName, L"", WS_CHILD, 0, 0, r.right, r.bottom, v.w, nullptr, inst, nullptr);
+  v.shut = CreateWindowExW(0, L"BUTTON", L"閉じる (Esc)", WS_CHILD, 0, 0, 10, 10, v.w, (HMENU)(INT_PTR)ID_QUIT, inst, nullptr); v.again = CreateWindowExW(0, L"BUTTON", L"つなぎ直す", WS_CHILD, 0, 0, 10, 10, v.w, (HMENU)(INT_PTR)ID_RETRY, inst, nullptr); idleLayout();
   AddClipboardFormatListener(v.w); SetTimer(v.w, 1, 1000, nullptr);
   WNDCLASSW bk{}; bk.lpfnWndProc = barProc2; bk.hInstance = inst; bk.lpszClassName = L"KaruDeskTop"; bk.hbrBackground = CreateSolidBrush(RGB(32, 32, 36)); bk.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW); RegisterClassW(&bk);
   v.bar = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, bk.lpszClassName, L"", WS_POPUP, 0, 0, 10, 10, v.w, nullptr, inst, nullptr); SetTimer(v.w, 2, 60, nullptr);
@@ -248,6 +271,7 @@ int runViewer(HINSTANCE inst, const Key& psk, std::vector<std::string> brokers) 
   v.hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyHook, inst, 0);
   c.onState = [](const std::wstring& s) { PostMessageW(v.w, WM_APP_STATE, 0, (LPARAM) new std::wstring(s)); };
   c.onMsg = [](const Bytes& b) { PostMessageW(v.w, WM_APP_MSG, 0, (LPARAM) new Bytes(b)); };
+  c.onEnded = [] { PostMessageW(v.w, WM_APP_ENDED, 0, 0); };
   c.onTick = [] { flushMove(); };
   c.onPicture = [](Gpu& g, ID3D11Texture2D* t, UINT s, UINT w, UINT h, uint32_t) { if (t) present(g, t, s, w, h); };
   SendMessageW(v.w, WM_DISPLAYCHANGE, 0, 0);

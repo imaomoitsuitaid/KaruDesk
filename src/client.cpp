@@ -73,7 +73,7 @@ void Client::run() {
     bool bye = s->bye;
     s->stop(true);
     std::unique_ptr<VideoRx> old; { Lock l(sM_); s_.reset(); old = std::move(rx_); }
-    if (bye) { state(L"別のPCがつないだので、ここは切断されました。\nもう一度使うには、開き直してください。"); if (onEnded) onEnded(); break; }
+    if (bye) { state(L"別のPCがつないだので、ここは切断されました。"); if (onEnded) onEnded(); retry_.wait(0); while (!stop_ && !retry_.wait(100)) {} again = false; continue; }
     if (!was && !stop_) {
       state(L"相手は見つかりましたが、直接つなぐ道が通りません。\nどちらかのネットワークが塞いでいる可能性があります。\n（試し続けています）");
       stopEv_.wait(4000);

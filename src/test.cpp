@@ -185,6 +185,7 @@ int wmain(int n, wchar_t** a) {
     for (int l : {0, 30, 80}) if (all || p == std::to_string(l)) session(l);
     if (all || p == "strangers") strangers();
     if (all || p == "jitter") jitter(); }
+  else if (cmd == "view") { Key k; if (!codeToKey(arg(2), k)) return 2; for (int i = 3; i < n; i++) br.push_back(arg(i)); return runViewer(GetModuleHandleW(nullptr), k, br); }
   else if (cmd == "latest") { Release r; CHECK(latestRelease(r)); wchar_t t[MAX_PATH]; GetTempPathW(MAX_PATH, t); std::wstring f = std::wstring(t) + L"karu-latest.exe"; CHECK(downloadRelease(r, f)); printf("   v%s\n", r.version.c_str()); r.sha256[0] = r.sha256[0] == '0' ? '1' : '0'; CHECK(!downloadRelease(r, f)); DeleteFileW(f.c_str()); }
   else if (cmd == "pair") pairing(arg(2));
   else if (cmd == "codec") codec();

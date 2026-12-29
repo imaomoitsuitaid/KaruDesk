@@ -11,3 +11,6 @@ Get-Content "$env:ProgramData\KaruDesk\log.txt"
 $same = $code -eq (Get-Content "$env:ProgramData\KaruDesk\host.key" -Raw)
 if (-not $ok -or -not $same -or (Get-Service KaruDesk).Status -ne 'Running') { 'FAILED'; exit 1 }
 "::notice::updated itself to $want, still paired, running"
+# an old exe opened by mistake must not put the old version back
+Start-Process (Resolve-Path out/old.exe).Path '--host-install' -Wait; $v = (Get-Item $exe).VersionInfo.FileVersion
+if ($v -ne $want -or (Get-Service KaruDesk).Status -ne 'Running') { "FAILED: old exe left $v"; exit 1 }; '::notice::an old exe does not bring the old version back'

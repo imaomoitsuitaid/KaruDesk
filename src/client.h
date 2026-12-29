@@ -22,6 +22,7 @@ public:
   std::function<void(const int16_t*, uint32_t)> onSound;
   Stats takeStats();
   bool up() const { return up_; }
+  void retry() { retry_.set(); }                  // after onEnded: call again
   void kick() { q_.set(); }                       // repaint
   // Any-thread callbacks; set before start()
   std::function<void(const std::wstring&)> onState;               // text to show while there is no picture; empty = connected
@@ -36,7 +37,7 @@ private:
   Key psk_; std::vector<std::string> brokers_;
   std::mutex sM_; std::shared_ptr<Session> s_; std::unique_ptr<VideoRx> rx_;
   std::mutex qM_; std::deque<Frame> fq_; Event q_; std::atomic<bool> flush_{false};
-  std::atomic<bool> stop_{false}, up_{false}, needKey_{false}; Event stopEv_; std::thread th_, dec_;
+  std::atomic<bool> stop_{false}, up_{false}, needKey_{false}; Event stopEv_, retry_; std::thread th_, dec_;
   std::atomic<uint32_t> view_{0}; std::atomic<bool> audioOn_{true};
   std::mutex stM_; Stats st_;
 };

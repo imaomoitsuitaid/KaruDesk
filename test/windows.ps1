@@ -23,6 +23,18 @@ $a = Get-Process KaruDesk | Sort-Object WorkingSet64; $c0 = ($a | Measure-Object
 "idle: $($a.Count) processes, $([math]::Round(($a | Measure-Object WorkingSet64 -Sum).Sum/1MB,1)) MB, cpu $([math]::Round(($c1-$c0)*10,2))% of one core" | Tee-Object logs/idle.txt
 $m = Start-T 'motion' @('motion','14'); $c = Start-T 'client' @('client', $code, '12'); Done 'client' $c 40
 if (-not (Select-String -Quiet 'state: connected' logs/client.txt)) { $bad += 'no connection through the service' }
+
+# closed by mistake: every KaruDesk process is ended while someone is connected; it must come back, and the viewer with it
+$c = Start-T 'comeback' @('client', $code, '45'); Start-Sleep 12
+foreach ($n in 1, 2) {
+  $old = (Get-Process KaruDesk).Id; Stop-Process -Name KaruDesk -Force; $w = [Diagnostics.Stopwatch]::StartNew()
+  while ($w.Elapsed.TotalSeconds -lt 20 -and @(Get-Process KaruDesk -ErrorAction SilentlyContinue | Where-Object { $_.Id -notin $old }).Count -lt 2) { Start-Sleep -Milliseconds 200 }
+  if ($w.Elapsed.TotalSeconds -ge 20) { $bad += "did not come back ($n)" }; "::notice::back $([math]::Round($w.Elapsed.TotalSeconds,1)) s after being ended"
+  if ($n -eq 1) { Start-Sleep 14 }
+}
+Done 'comeback' $c 60
+$times = @(Select-String 'state: connected' logs/comeback.txt).Count; "::notice::connected $times times"; if ($times -lt 2) { $bad += 'viewer did not reconnect' }
+Stop-Service KaruDesk; Start-Sleep 8; if (Get-Process KaruDesk -ErrorAction SilentlyContinue) { $bad += 'a proper stop did not hold' }; Start-Service KaruDesk
 Copy-Item "$env:ProgramData\KaruDesk\log.txt" logs/host-log.txt
 if (-not (Select-String -Quiet 'first picture' logs/client.txt)) { "::warning::no picture on this machine (it has no real display)" }
 Start-Process $app '--host-remove' -Wait

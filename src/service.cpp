@@ -12,6 +12,12 @@ std::wstring installedExe() {
 }
 static std::wstring keyPath() { return dataDir() + L"\\host.key"; }
 
+struct Sc { SC_HANDLE h; ~Sc() { if (h) CloseServiceHandle(h); } operator SC_HANDLE() const { return h; } };
+// However the program ends (Task Manager, a crash), Windows starts it again; only a proper stop or removal keeps it down
+static void comeBack(SC_HANDLE s) {
+  SC_ACTION a[3] = {{SC_ACTION_RESTART, 1000}, {SC_ACTION_RESTART, 1000}, {SC_ACTION_RESTART, 5000}}; SERVICE_FAILURE_ACTIONSW f{3600, nullptr, nullptr, 3, a};
+  ChangeServiceConfig2W(s, SERVICE_CONFIG_FAILURE_ACTIONS, &f);
+}
 // ---------------------------------------------------------------- the service: keeps one agent running on the console session
 static SERVICE_STATUS_HANDLE gSt; static HANDLE gStop, gWake;
 static void report(DWORD s) {
@@ -57,6 +63,7 @@ static void WINAPI svcMain(DWORD, LPWSTR*) {
   if (!gSt) return;
   logOpen(dataDir() + L"\\log.txt"); logf("service %ls started", KARU_VERSION);
   report(SERVICE_RUNNING);
+  { Sc m{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)}; Sc s{m ? OpenServiceW(m, SVC, SERVICE_CHANGE_CONFIG | SERVICE_START) : nullptr}; if (s) comeBack(s); }     // installs made by older versions too
   PSECURITY_DESCRIPTOR sd = nullptr; ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)", SDDL_REVISION_1, &sd, nullptr);
   SECURITY_ATTRIBUTES sa{sizeof sa, sd, FALSE};
   HANDLE agentStop = CreateEventW(&sa, TRUE, FALSE, STOP_EVENT);
@@ -65,13 +72,13 @@ static void WINAPI svcMain(DWORD, LPWSTR*) {
   HANDLE job = CreateJobObjectW(nullptr, nullptr); JOBOBJECT_EXTENDED_LIMIT_INFORMATION ji{}; ji.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
   SetInformationJobObject(job, JobObjectExtendedLimitInformation, &ji, sizeof ji);
   if (noSleep()) SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
-  HANDLE agent = nullptr; DWORD sess = 0xFFFFFFFF; DWORD wait = 0; uint32_t began = 0;
+  HANDLE agent = nullptr; DWORD sess = 0xFFFFFFFF; DWORD wait = 0; uint32_t began = 0; int fast = 0;
   auto end = [&] { if (!agent) return; SetEvent(agentStop); if (WaitForSingleObject(agent, 5000) != WAIT_OBJECT_0) TerminateProcess(agent, 1); CloseHandle(agent); agent = nullptr; ResetEvent(agentStop); ResetEvent(busy); };
   for (;;) {
     HANDLE h[3] = {gStop, gWake, agent};
     DWORD r = WaitForMultipleObjects(agent ? 3 : 2, h, FALSE, agent ? INFINITE : wait);
     if (r == WAIT_OBJECT_0) break;
-    if (r == WAIT_OBJECT_0 + 2) { DWORD c = 0; GetExitCodeProcess(agent, &c); logf("agent ended (%lu)", c); CloseHandle(agent); agent = nullptr; ResetEvent(busy); wait = nowMs() - began > 60000 ? 500 : 5000; continue; }
+    if (r == WAIT_OBJECT_0 + 2) { DWORD c = 0; GetExitCodeProcess(agent, &c); logf("agent ended (%lu)", c); CloseHandle(agent); agent = nullptr; ResetEvent(busy); fast = nowMs() - began > 60000 ? 0 : fast + 1; wait = fast < 3 ? 500 : 5000; continue; }
     DWORD now = WTSGetActiveConsoleSessionId();
     if (agent && now != sess) end();
     if (!agent) { wait = 3000; if (now != 0xFFFFFFFF) { sess = now; began = nowMs(); agent = spawnAgent(now, job); } }
@@ -81,7 +88,6 @@ static void WINAPI svcMain(DWORD, LPWSTR*) {
 int serviceMain() { SERVICE_TABLE_ENTRYW t[] = {{(LPWSTR)SVC, svcMain}, {nullptr, nullptr}}; return StartServiceCtrlDispatcherW(t) ? 0 : 1; }
 
 // ---------------------------------------------------------------- setup
-struct Sc { SC_HANDLE h; ~Sc() { if (h) CloseServiceHandle(h); } operator SC_HANDLE() const { return h; } };
 bool serviceInstalled() { Sc m{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)}; Sc s{m ? OpenServiceW(m, SVC, SERVICE_QUERY_STATUS) : nullptr}; return s.h; }
 bool serviceRunning() { Sc m{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)}; Sc s{m ? OpenServiceW(m, SVC, SERVICE_QUERY_STATUS) : nullptr}; SERVICE_STATUS st; return s && QueryServiceStatus(s, &st) && st.dwCurrentState == SERVICE_RUNNING; }
 static void stopSvc(SC_HANDLE s) {
@@ -127,7 +133,7 @@ bool hostInstall(std::string& code, std::wstring& err) {
   Sc s{OpenServiceW(m, SVC, SERVICE_ALL_ACCESS)};
   if (s) stopSvc(s);
   std::wstring exe = installedExe(), self = selfPath();
-  if (_wcsicmp(exe.c_str(), self.c_str())) {
+  if (_wcsicmp(exe.c_str(), self.c_str()) && !(s && newer(fileVersion(exe), KARU_VER))) {      // never put an older version over a newer one
     CreateDirectoryW(exe.substr(0, exe.rfind(L'\\')).c_str(), nullptr);
     MoveFileExW(exe.c_str(), (exe + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);       // a running copy can be renamed, not overwritten
     if (!CopyFileW(self.c_str(), exe.c_str(), FALSE)) { err = L"プログラムをコピーできませんでした。"; return false; }
@@ -140,11 +146,13 @@ bool hostInstall(std::string& code, std::wstring& err) {
     s.h = CreateServiceW(m, SVC, L"KaruDesk リモートデスクトップ", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, cmd.c_str(), nullptr, nullptr, L"Tcpip\0Dnscache\0", nullptr, nullptr);
     if (!s) { err = L"常駐の登録に失敗しました。"; return false; }
     SERVICE_DESCRIPTIONW d{(LPWSTR)L"接続コードを知っている自分のPCからの遠隔操作を受け付けます。"}; ChangeServiceConfig2W(s, SERVICE_CONFIG_DESCRIPTION, &d);
-    SC_ACTION a[3] = {{SC_ACTION_RESTART, 3000}, {SC_ACTION_RESTART, 10000}, {SC_ACTION_RESTART, 60000}}; SERVICE_FAILURE_ACTIONSW f{86400, nullptr, nullptr, 3, a}; ChangeServiceConfig2W(s, SERVICE_CONFIG_FAILURE_ACTIONS, &f);
+    comeBack(s);
   }
   run(L"advfirewall firewall delete rule name=\"KaruDesk\"");
   run(L"advfirewall firewall add rule name=\"KaruDesk\" dir=in action=allow protocol=udp profile=any program=\"" + exe + L"\"");
   if (!StartServiceW(s, 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING) { err = L"常駐を開始できませんでした。"; return false; }
+  for (int i = 0; i < 100 && !serviceRunning(); i++) Sleep(100);
+  if (!serviceRunning()) { err = L"常駐を開始できませんでした。"; return false; }
   return true;
 }
 void setNoSleep(bool on) {

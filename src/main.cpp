@@ -115,17 +115,20 @@ static void startWindow() {
 
 // ---------------------------------------------------------------- settings of the controlled side (administrator)
 static HWND gCode, gHs, gOn, gOff, gNew, gSleep; static std::unique_ptr<PairHost> gPair; static std::string gPairFor;
+static void label(HWND w, const std::wstring& t) { wchar_t b[256]; GetWindowTextW(w, b, 256); if (t != b) SetWindowTextW(w, t.c_str()); }      // once a second, so only touch what changed
 static void refresh() {
   std::string c; bool in = serviceInstalled(), run = serviceRunning(), have = in && hostCode(c);
-  if (!run || !have) { gPair.reset(); gPairFor.clear(); SetWindowTextW(gCode, L""); }
+  if (!run || !have) { gPair.reset(); gPairFor.clear(); label(gCode, L""); }
   else if (gPairFor != c) {
     gPair.reset(); gPairFor = c; HWND h = GetParent(gCode); SetWindowTextW(gCode, L"…");
     gPair = std::make_unique<PairHost>(c, [h](const std::string& d, bool ok) { PostMessageW(h, WM_APP_DIGITS, ok, atoi(d.c_str())); });
   }
-  SetWindowTextW(gHs, run ? L"受け付け中です。新しいPCを登録する時は、この番号を相手側に入れます。" : in ? L"止まっています。" : L"まだ受け付けていません。");
-  SetWindowTextW(gOn, in ? L"このexeの版で入れ直す" : L"受け付けを始める");
-  for (HWND x : {gOff, gNew, gSleep}) EnableWindow(x, in);
-  SendMessageW(gSleep, BM_SETCHECK, noSleep(), 0);
+  std::string iv = in ? fileVersion(installedExe()) : ""; bool older = in && newer(iv, KARU_VER), update = in && newer(KARU_VER, iv);
+  label(gHs, run ? L"受け付け中です（版 " + widen(iv) + L"）。新しいPCの登録には、この番号を使います。" : in ? L"止まっています。" : L"まだ受け付けていません。");
+  label(gOn, !in ? L"受け付けを始める" : older ? L"もっと新しい版が入っています" : update ? L"新しい版 " KARU_VERSION L" にする" : run ? L"この版で入れ直す" : L"受け付けを再開する");
+  auto en = [](HWND x, bool e) { if (!IsWindowEnabled(x) == e) EnableWindow(x, e); };
+  en(gOn, !older || !run); for (HWND x : {gOff, gNew, gSleep}) en(x, in);
+  WPARAM ns = noSleep(); if ((WPARAM)SendMessageW(gSleep, BM_GETCHECK, 0, 0) != ns) SendMessageW(gSleep, BM_SETCHECK, ns, 0);
 }
 static void install(HWND h, std::string c) {
   std::wstring e; SetCursor(LoadCursorW(nullptr, (LPCWSTR)IDC_WAIT)); SetWindowTextW(gHs, L"準備しています…"); UpdateWindow(h);
@@ -141,6 +144,7 @@ static LRESULT CALLBACK hostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case 5: setNoSleep(SendMessageW(gSleep, BM_GETCHECK, 0, 0)); refresh(); return 0;
   }
   if (m == WM_CTLCOLORSTATIC) { SetBkMode((HDC)w, TRANSPARENT); return (LRESULT)GetStockObject(WHITE_BRUSH); }
+  if (m == WM_TIMER) { refresh(); return 0; }
   if (m == WM_DESTROY) { gPair.reset(); PostQuitMessage(0); return 0; }
   return DefWindowProcW(h, m, w, l);
 }
@@ -153,7 +157,9 @@ static void hostWindow() {
   gSleep = ctl(h, L"BUTTON", L"外からつなげるように、このPCを自動でスリープさせない", WS_TABSTOP | BS_AUTOCHECKBOX, 20, 134, 420, 26, 5, f);
   gOn = ctl(h, L"BUTTON", L"", WS_TABSTOP | BS_DEFPUSHBUTTON, 20, 176, 420, 38, 1, f);
   gOff = ctl(h, L"BUTTON", L"遠隔操作をやめる（設定を消す）", WS_TABSTOP, 20, 226, 420, 34, 2, f);
-  refresh(); loop(h);
+  refresh(); SetTimer(h, 1, 1000, nullptr);
+  if (serviceInstalled() && newer(KARU_VER, fileVersion(installedExe()))) PostMessageW(h, WM_COMMAND, 1, 0);       // a newer exe was opened: that is what it is for
+  loop(h);
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
