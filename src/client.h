@@ -21,6 +21,7 @@ public:
   bool playAudio = true;                          // false: receive only (tests)
   std::function<void(const int16_t*, uint32_t)> onSound;
   Stats takeStats();
+  std::atomic<bool> relay{false};                 // a relay has answered: the internet works
   bool up() const { return up_; }
   void retry() { retry_.set(); }                  // after onEnded: call again
   void kick() { q_.set(); }                       // repaint

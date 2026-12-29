@@ -2,6 +2,7 @@
 #include "host.h"
 #include "pair.h"
 #include "service.h"
+#include "guard.h"
 #include "update.h"
 #include <commctrl.h>
 #include <shellapi.h>
@@ -139,6 +140,12 @@ static LRESULT CALLBACK hostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
   if (m == WM_APP_DIGITS) { wchar_t b[64]; if (w) lstrcpyW(b, L"登録しました"); else wsprintfW(b, L"%04d %04d", (int)l / 10000, (int)l % 10000); SetWindowTextW(gCode, b); return 0; }
   if (m == WM_COMMAND) switch (LOWORD(w)) {
     case 1: install(h, ""); return 0;
+    case 2: case 3: case 5: {
+      HANDLE b = OpenEventW(SYNCHRONIZE, FALSE, BUSY_EVENT); bool away = b && WaitForSingleObject(b, 0) == WAIT_OBJECT_0; if (b) CloseHandle(b);
+      if (away) { MessageBoxW(h, L"遠隔操作中は変えられません。\n離れた場所から押すと、つなげなくなるおそれがあるためです。このPCの前で、切断してから変えてください。", APP_NAME, MB_ICONINFORMATION); refresh(); return 0; }
+    }
+    }
+    if (m == WM_COMMAND) switch (LOWORD(w)) {
     case 2: if (MessageBoxW(h, L"このPCへの遠隔操作をやめて、常駐・コード・ファイアウォールの設定を消します。", APP_NAME, MB_OKCANCEL | MB_ICONQUESTION) == IDOK) { hostRemove(); refresh(); } return 0;
     case 3: if (MessageBoxW(h, L"今まで登録したPCからは、つなげなくなります。もう一度番号で登録すれば使えます。", APP_NAME, MB_OKCANCEL | MB_ICONQUESTION) == IDOK) install(h, newCode()); return 0;
     case 5: setNoSleep(SendMessageW(gSleep, BM_GETCHECK, 0, 0)); refresh(); return 0;
@@ -171,12 +178,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
   int n; LPWSTR* a = CommandLineToArgvW(GetCommandLineW(), &n); std::wstring cmd = n > 1 ? a[1] : L"";
   if (cmd == L"--service") return serviceMain();
   if (cmd == L"--restart-updated") return restartUpdated();
+  if (cmd == L"--guard") return guardMain();
+  if (cmd == L"--finish-update") return finishUpdate();
+  if (cmd == L"--self-check") { logOpen(dataDir() + L"\\log.txt"); return 10 + selfCheck(); }
   if (cmd == L"--agent") {
     HANDLE stop = OpenEventW(SYNCHRONIZE, FALSE, STOP_EVENT); std::string c; Key k;
     if (!stop) return 2;                               // only the service starts agents
     logOpen(dataDir() + L"\\log.txt");
     if (!hostCode(c) || !codeToKey(c, k)) { logf("no pairing code"); return 3; }
-    runHost(k, stop, {}, true, OpenEventW(EVENT_MODIFY_STATE, FALSE, BUSY_EVENT), OpenEventW(EVENT_MODIFY_STATE, FALSE, UPDATE_EVENT)); return 0;
+#ifdef KARU_BROKEN      // for the tests: an update that starts well but cannot be reached
+    { HANDLE b = OpenEventW(EVENT_MODIFY_STATE, FALSE, BEAT_EVENT); while (WaitForSingleObject(stop, 5000) == WAIT_TIMEOUT) SetEvent(b); return 0; }
+#endif
+    runHost(k, stop, {}, true, OpenEventW(EVENT_MODIFY_STATE, FALSE, BUSY_EVENT), OpenEventW(EVENT_MODIFY_STATE, FALSE, UPDATE_EVENT), OpenEventW(EVENT_MODIFY_STATE, FALSE, BEAT_EVENT)); return 0;
   }
   INITCOMMONCONTROLSEX ic{sizeof ic, ICC_STANDARD_CLASSES}; InitCommonControlsEx(&ic);
   if (cmd == L"--host-install") { std::string c; std::wstring e; return hostInstall(c, e) ? 0 : 1; }      // same as the button, for scripts (administrator)

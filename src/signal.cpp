@@ -77,6 +77,14 @@ void Signal::incoming(const std::string& text) {
   if (!stop_) fn_(m);
 }
 
+int Signal::probe() {
+  static const char T[] = "probe"; Bytes e(12 + 5 + 16); randomBytes(e.data(), 12); int n = 0;
+  { Lock l(gcmM_); if (!gcm_.seal(e.data(), (const uint8_t*)T, 5, e.data() + 12)) return 0; }
+  std::string t = b64(e); Bytes b; mqttStr(b, sub_); b.insert(b.end(), t.begin(), t.end()); Bytes p = mqttPkt(0x30, b);
+  for (auto& c : ch_) if (!c->ntfy) n += c->send(p.data(), p.size());
+  return n;
+}
+
 void Signal::publish(const Bytes& msg) {
   Bytes e(12 + msg.size() + 16);
   randomBytes(e.data(), 12);

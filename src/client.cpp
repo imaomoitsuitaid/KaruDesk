@@ -46,7 +46,7 @@ void Client::run() {
     h.cands = s->gather();
     uint32_t t0 = nowMs(), last = 0; int chans = 0;
     while (!stop_) {
-      int c = q->sig->connected();
+      int c = q->sig->connected(); if (c) relay = true;
       if (c && (c > chans || nowMs() - last > 2500)) { q->sig->publish(h.build()); last = nowMs(); chans = c; }
       if (q->ev.wait(50)) break;
       uint32_t el = nowMs() - t0;

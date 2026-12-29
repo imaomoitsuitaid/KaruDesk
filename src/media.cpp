@@ -140,6 +140,10 @@ bool Encoder::open(Gpu& g, UINT w, UINT h, uint32_t rate, Out out) {
     CoTaskMemFree(a);
     if (ok) return true;
   }
+  return software();
+}
+bool Encoder::openCpu(UINT w, UINT h, uint32_t rate, Out out) { close(); g_ = nullptr; w_ = w; h_ = h; rate_ = rate; out_ = std::move(out); return software(); }
+bool Encoder::software() {
   hw = false; name = L"software";
   ComPtr<IMFTransform> s;
   static const GUID CLSID_H264Enc = {0x6ca50344, 0x051a, 0x4ded, {0x97, 0x79, 0xa4, 0x33, 0x05, 0x16, 0x5e, 0x35}};
@@ -209,7 +213,7 @@ bool Encoder::drain() {      // one ProcessOutput; for the sync encoder "needs m
 }
 bool Encoder::encode(ID3D11Texture2D* tex, bool key, uint32_t ts) {
   if (broken_ || !t_) return false;
-  ComPtr<IMFMediaBuffer> b; ComPtr<IMFSample> s; HRESULT h;
+  ComPtr<IMFMediaBuffer> b; HRESULT h;
   if (d3dIn_) {
     h = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), tex, 0, FALSE, &b);
     if (FAILED(h)) return false;
@@ -224,7 +228,17 @@ bool Encoder::encode(ID3D11Texture2D* tex, bool key, uint32_t ts) {
     for (UINT y = 0; y < h_ * 3 / 2; y++) memcpy(q + y * w_, (BYTE*)m.pData + y * m.RowPitch, w_);
     b->Unlock(); b->SetCurrentLength(w_ * h_ * 3 / 2); g_->ctx->Unmap(stage_.Get(), 0);
   }
-  MFCreateSample(&s); s->AddBuffer(b.Get());
+  return feed(b.Get(), key, ts);
+}
+bool Encoder::encodeCpu(const uint8_t* p, bool key, uint32_t ts) {
+  if (broken_ || !t_) return false;
+  ComPtr<IMFMediaBuffer> b; BYTE* q; DWORD n = w_ * h_ * 3 / 2;
+  if (FAILED(MFCreateMemoryBuffer(n, &b)) || FAILED(b->Lock(&q, nullptr, nullptr))) return false;
+  memcpy(q, p, n); b->Unlock(); b->SetCurrentLength(n); return feed(b.Get(), key, ts);
+}
+bool Encoder::feed(IMFMediaBuffer* b, bool key, uint32_t ts) {
+  ComPtr<IMFSample> s; HRESULT h;
+  MFCreateSample(&s); s->AddBuffer(b);
   LONGLONG tm = n_++ * 166667; s->SetSampleTime(tm); s->SetSampleDuration(166667);
   { Lock l(tsM_); ts_[tm / 1000] = ts; if (ts_.size() > 100) ts_.erase(ts_.begin()); }
   if (key) setU32(api_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);

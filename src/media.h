@@ -34,6 +34,8 @@ public:
   using Out = std::function<void(Bytes&&, bool key, uint32_t ts)>;
   ~Encoder() { close(); }
   bool open(Gpu& g, UINT w, UINT h, uint32_t bitrate, Out out);
+  bool openCpu(UINT w, UINT h, uint32_t bitrate, Out out);     // no GPU involved at all
+  bool encodeCpu(const uint8_t* nv12, bool key, uint32_t ts);
   void close();
   bool encode(ID3D11Texture2D* nv12, bool key, uint32_t ts);   // false: encoder broke, reopen
   bool ready(DWORD ms);                                        // may take another frame
@@ -42,6 +44,8 @@ public:
 private:
   bool tryOpen(IMFActivate* act, IMFTransform* sw, bool async);
   bool drain();
+  bool software();
+  bool feed(IMFMediaBuffer* b, bool key, uint32_t ts);
   void events();
   Gpu* g_ = nullptr; UINT w_ = 0, h_ = 0; uint32_t rate_ = 0; Out out_;
   ComPtr<IMFTransform> t_; ComPtr<ICodecAPI> api_; ComPtr<IMFMediaEventGenerator> eg_; ComPtr<IMFDXGIDeviceManager> mgr_;

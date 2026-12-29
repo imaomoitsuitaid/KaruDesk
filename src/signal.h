@@ -9,6 +9,7 @@ public:
   Signal(const Key& psk, bool host, Fn onMsg, std::vector<std::string> brokers = {});
   ~Signal();
   void publish(const Bytes& msg);
+  int probe();                    // sends a note to our own address through the MQTT relays; returns how many took it
   int connected() const { return up_; }
 private:
   struct Chan;

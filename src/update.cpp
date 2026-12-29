@@ -48,8 +48,9 @@ bool downloadRelease(const Release& r, const std::wstring& to) {
   if (fileVersion(to) != r.version) { logf("update: wrong version inside"); DeleteFileW(to.c_str()); return false; }
   return true;
 }
-bool swapExe(const std::wstring& t, const std::wstring& fresh) {
-  std::wstring old = t + L".old"; if (!MoveFileExW(t.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) return false;
-  if (CopyFileW(fresh.c_str(), t.c_str(), TRUE)) return true;
-  DeleteFileW(t.c_str()); MoveFileExW(old.c_str(), t.c_str(), 0); return false;
+bool swapIn(const std::wstring& n, const std::wstring& t) {
+  MoveFileExW(t.c_str(), (t + L".old").c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);      // a running program can be renamed, not overwritten
+  if (MoveFileExW(n.c_str(), t.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+  logf("replace failed %lu", GetLastError()); MoveFileExW((t + L".old").c_str(), t.c_str(), 0); return false;
 }
+bool swapExe(const std::wstring& t, const std::wstring& fresh) { std::wstring n = t + L".new"; return CopyFileW(fresh.c_str(), n.c_str(), FALSE) && fileVersion(n) == fileVersion(fresh) && swapIn(n, t); }

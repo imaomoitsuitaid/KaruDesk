@@ -7,7 +7,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update -q && sudo apt-get install -yq g++-mingw-w64-x86-64-posix
-      - run: make -j4 && cp out/KaruDesk.exe out/karutest.exe /tmp && make -j4 VER=1.0.9 out/KaruDesk.exe && mv out/KaruDesk.exe out/old.exe && cp /tmp/*.exe out/
+      - run: make -j4 && cp out/KaruDesk.exe out/karutest.exe /tmp && make clean && make -j4 VER=9.9.9 EXTRA=-DKARU_BROKEN out/KaruDesk.exe && cp out/KaruDesk.exe /tmp/broken.exe && make clean && make -j4 VER=1.0.9 out/KaruDesk.exe && mv out/KaruDesk.exe /tmp/old.exe && cp /tmp/*.exe out/
       - uses: actions/upload-artifact@v4
         with: { name: exe, path: "out/*.exe" }
   test:
@@ -23,8 +23,18 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: logs, path: "logs/*", if-no-files-found: ignore }
+  survive:         # break it in every way we can think of; it has to come back by itself
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: exe, path: out }
+      - run: ./test/survive.ps1
+        shell: pwsh
   release:
-    needs: test
+    needs: [test, survive]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -39,10 +49,11 @@ jobs:
     needs: release
     if: ${{ !github.event.repository.private }}
     runs-on: windows-2022
-    timeout-minutes: 8
+    timeout-minutes: 10
+    strategy: { fail-fast: false, matrix: { from: [old, v1.1.1] } }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { name: exe, path: out }
-      - run: ./test/update.ps1
+      - run: ./test/update.ps1 ${{ matrix.from }}
         shell: pwsh

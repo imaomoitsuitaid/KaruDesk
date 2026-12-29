@@ -15,7 +15,7 @@ out/t_%.o: src/%.cpp $(wildcard src/*.h)
 out/app.o: src/app.rc src/app.manifest src/app.ico
 	@mkdir -p out
 	x86_64-w64-mingw32-windres -I src src/app.rc $@
-out/KaruDesk.exe: $(COMMON:%=out/%.o) out/viewer.o out/service.o out/main.o out/app.o
+out/KaruDesk.exe: $(COMMON:%=out/%.o) out/viewer.o out/service.o out/guard.o out/main.o out/app.o
 	$(CXX) -municode -mwindows $^ -o $@ $(LIBS)
 out/karutest.exe: $(COMMON:%=out/t_%.o) out/t_test.o out/t_viewer.o
 	$(CXX) -municode $^ -o $@ $(LIBS)

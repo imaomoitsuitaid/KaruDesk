@@ -70,7 +70,7 @@ bool writeFile(const std::wstring& path, const void* p, size_t n) {
   HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
   if (h == INVALID_HANDLE_VALUE) return false;
   DWORD w = 0;
-  bool ok = WriteFile(h, p, (DWORD)n, &w, nullptr) && w == n;
+  bool ok = WriteFile(h, p, (DWORD)n, &w, nullptr) && w == n && FlushFileBuffers(h);
   CloseHandle(h);
   return ok;
 }

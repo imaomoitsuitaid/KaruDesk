@@ -36,7 +36,7 @@ Done 'comeback' $c 60
 $times = @(Select-String 'state: connected' logs/comeback.txt).Count; "::notice::connected $times times"; if ($times -lt 2) { $bad += 'viewer did not reconnect' }
 Stop-Service KaruDesk; Start-Sleep 8; if (Get-Process KaruDesk -ErrorAction SilentlyContinue) { $bad += 'a proper stop did not hold' }; Start-Service KaruDesk
 Copy-Item "$env:ProgramData\KaruDesk\log.txt" logs/host-log.txt
-if (-not (Select-String -Quiet 'first picture' logs/client.txt)) { "::warning::no picture on this machine (it has no real display)" }
+if (-not (Select-String -Quiet 'first picture' logs/client.txt)) { $bad += 'no picture' }
 Start-Process $app '--host-remove' -Wait
 if (Get-Service KaruDesk -ErrorAction SilentlyContinue) { $bad += 'service left behind' }
 if (Test-Path "$env:ProgramData\KaruDesk") { $bad += 'data left behind' }
