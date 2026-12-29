@@ -123,6 +123,8 @@ LRESULT CALLBACK keyHook(int code, WPARAM wp, LPARAM lp) {
   if (vk == VK_PAUSE) { s = VK_PAUSE; f |= 4; }
   else if (ext && vk != VK_RSHIFT && vk != VK_NUMLOCK) f |= 2;
   Wr w; w.put<uint8_t>(M_KEY).put(s).put(f); v.c->sendMsg(w.b);
+  // Pressed before this window came to the front (Alt+Tab): this PC has to see it go up again, or it stays held here
+  if (up && (GetAsyncKeyState(vk) & 0x8000)) return CallNextHookEx(nullptr, code, wp, lp);
   return 1;
 }
 
