@@ -1,0 +1,221 @@
+#include "client.h"
+#include <windowsx.h>
+
+namespace {
+enum { WM_APP_STATE = WM_APP + 1, WM_APP_MSG, WM_APP_SHOW, ID_FULL = 100, ID_MON, ID_QUIT };
+struct View {
+  HWND w = nullptr, canvas = nullptr; Client* c = nullptr; HMENU menu = nullptr; HHOOK hook = nullptr;
+  std::wstring state = L"準備しています…"; bool ended = false;
+  HCURSOR cur = nullptr; bool curVis = true, made = false;
+  std::atomic<uint32_t> pic{0};                      // picture size w<<16|h
+  int mons = 1, mon = 0; bool hwEnc = true;
+  bool full = false; WINDOWPLACEMENT wp{sizeof(WINDOWPLACEMENT)};
+  int buttons = 0; bool rel = false; POINT anchor{}; double relX = 0, relY = 0;
+  std::atomic<uint32_t> pos{0}, seq{0}; std::atomic<bool> moved{false}; std::atomic<uint32_t> lastMove{0};
+  std::set<uint32_t> down; std::wstring clip;
+  ComPtr<IDXGISwapChain1> sc; Blitter bl; UINT sw = 0, sh = 0;
+} v;
+
+RECT picRect(int cw, int ch) {
+  uint32_t p = v.pic; double pw = p >> 16, ph = p & 0xFFFF;
+  if (!p || cw <= 0 || ch <= 0) return {0, 0, cw, ch};
+  double s = std::min(cw / pw, ch / ph); if (s > 1 && s < 1.02) s = 1;
+  int w = std::max(1, (int)(pw * s + 0.5)), h = std::max(1, (int)(ph * s + 0.5)), x = (cw - w) / 2, y = (ch - h) / 2;
+  return {x, y, x + w, y + h};
+}
+void present(Gpu& g, ID3D11Texture2D* t, UINT sl, UINT w, UINT h) {
+  RECT r; GetClientRect(v.canvas, &r); UINT cw = std::max(8L, r.right), ch = std::max(8L, r.bottom);
+  if (!v.sc) {
+    ComPtr<IDXGIDevice> d; ComPtr<IDXGIAdapter> a; ComPtr<IDXGIFactory2> f;
+    if (FAILED(g.dev.As(&d)) || FAILED(d->GetAdapter(&a)) || FAILED(a->GetParent(IID_PPV_ARGS(&f)))) return;
+    DXGI_SWAP_CHAIN_DESC1 s{}; s.Width = cw; s.Height = ch; s.Format = DXGI_FORMAT_B8G8R8A8_UNORM; s.SampleDesc.Count = 1; s.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    s.BufferCount = 2; s.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD; s.Scaling = DXGI_SCALING_STRETCH; s.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    HRESULT e = f->CreateSwapChainForHwnd(g.dev.Get(), v.canvas, &s, nullptr, nullptr, &v.sc);
+    if (FAILED(e)) { logf("swap chain %08lx", e); return; }
+    f->MakeWindowAssociation(v.canvas, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+    v.sw = cw; v.sh = ch;
+  }
+  if (v.sw != cw || v.sh != ch) { if (FAILED(v.sc->ResizeBuffers(0, cw, ch, DXGI_FORMAT_UNKNOWN, 0))) { v.sc.Reset(); return; } v.sw = cw; v.sh = ch; }
+  uint32_t np = w << 16 | h; bool first = v.pic.exchange(np) == 0;
+  ComPtr<ID3D11Texture2D> bb; if (FAILED(v.sc->GetBuffer(0, IID_PPV_ARGS(&bb)))) return;
+  if (v.bl.blit(g, t, sl, w, h, bb.Get(), cw, ch, picRect(cw, ch), false)) v.sc->Present(0, 0);
+  if (first) PostMessageW(v.w, WM_APP_SHOW, 0, 0);
+}
+
+void flushMove() {
+  if (!v.moved.exchange(false)) return;
+  uint32_t p = v.pos; Wr w; w.put(++v.seq).put((uint16_t)(p >> 16)).put((uint16_t)p); v.lastMove = nowMs();
+  v.c->sendPkt(MOVE, w.b);
+}
+void setPos(int x, int y) {
+  RECT c; GetClientRect(v.w, &c); RECT r = picRect(c.right, c.bottom);
+  auto n = [](int a, int lo, int hi) { return (uint32_t)std::clamp<int64_t>(hi - lo > 1 ? (int64_t)(a - lo) * 65535 / (hi - lo - 1) : 0, 0, 65535); };
+  v.pos = n(x, r.left, r.right) << 16 | n(y, r.top, r.bottom); v.moved = true;
+}
+void setRel(bool on) {
+  if (on == v.rel) return;
+  v.rel = on; v.relX = v.relY = 0;
+  if (on) GetCursorPos(&v.anchor); else SetCursorPos(v.anchor.x, v.anchor.y);
+  SetCursor(on ? nullptr : v.cur);
+}
+void button(int b, bool d, LPARAM l) {
+  if (!v.rel) setPos(GET_X_LPARAM(l), GET_Y_LPARAM(l));
+  v.moved = false; uint32_t p = v.pos;
+  Wr w; w.put<uint8_t>(M_BUTTON).put((uint8_t)b).put((uint8_t)d).put((uint8_t)!v.rel).put(++v.seq).put((uint16_t)(p >> 16)).put((uint16_t)p);
+  v.c->sendMsg(w.b);
+  if (d) { v.buttons |= 1 << b; SetCapture(v.w); } else { v.buttons &= ~(1 << b); if (!v.buttons) { ReleaseCapture(); setRel(false); } }
+}
+void release() { v.down.clear(); v.buttons = 0; setRel(false); v.c->sendMsg({M_RELEASE}); }
+void fullscreen() {
+  v.full = !v.full; DWORD st = GetWindowLongW(v.w, GWL_STYLE);
+  if (v.full) {
+    GetWindowPlacement(v.w, &v.wp); MONITORINFO mi{sizeof mi}; GetMonitorInfoW(MonitorFromWindow(v.w, MONITOR_DEFAULTTONEAREST), &mi);
+    SetMenu(v.w, nullptr); SetWindowLongW(v.w, GWL_STYLE, st & ~WS_OVERLAPPEDWINDOW);
+    SetWindowPos(v.w, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+  } else {
+    SetWindowLongW(v.w, GWL_STYLE, st | WS_OVERLAPPEDWINDOW); SetMenu(v.w, v.menu); SetWindowPlacement(v.w, &v.wp);
+    SetWindowPos(v.w, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+  }
+}
+void nextMon() { if (v.mons > 1) v.c->sendMsg({M_MONITOR, (uint8_t)((v.mon + 1) % v.mons)}); }
+
+LRESULT CALLBACK keyHook(int code, WPARAM wp, LPARAM lp) {
+  auto k = (KBDLLHOOKSTRUCT*)lp;
+  if (code != HC_ACTION || GetForegroundWindow() != v.w || !v.c->up() || k->scanCode > 0xFF || k->vkCode == VK_PACKET || GetMenuState(v.menu, 0, MF_BYPOSITION) & MF_HILITE)
+    return CallNextHookEx(nullptr, code, wp, lp);
+  bool up = k->flags & LLKHF_UP, ext = k->flags & LLKHF_EXTENDED; uint32_t vk = k->vkCode;
+  if (up) v.down.erase(vk); else v.down.insert(vk);
+  auto has = [](std::initializer_list<uint32_t> l) { for (uint32_t x : l) if (v.down.count(x)) return true; return false; };
+  if (!up && has({VK_LCONTROL, VK_RCONTROL}) && has({VK_LMENU, VK_RMENU}) && has({VK_LSHIFT, VK_RSHIFT}) && (vk == 'F' || vk == 'M' || vk == 'Q')) {
+    release(); PostMessageW(v.w, WM_COMMAND, vk == 'F' ? ID_FULL : vk == 'M' ? ID_MON : ID_QUIT, 0); return 1;
+  }
+  uint16_t s = (uint16_t)k->scanCode; uint8_t f = up ? 1 : 0;
+  if (vk == VK_PAUSE) { s = VK_PAUSE; f |= 4; }
+  else if (ext && vk != VK_RSHIFT && vk != VK_NUMLOCK) f |= 2;
+  Wr w; w.put<uint8_t>(M_KEY).put(s).put(f); v.c->sendMsg(w.b);
+  return 1;
+}
+
+void onCursorMsg(Rd& r) {
+  bool vis = r.get<uint8_t>();
+  if (!vis) { v.curVis = false; if (v.buttons) setRel(true); return; }
+  int w = r.get<uint16_t>(), h = r.get<uint16_t>(), hx = r.get<uint16_t>(), hy = r.get<uint16_t>(); bool color = r.get<uint8_t>();
+  if (!r.ok || !w || !h || w > 256 || h > 256) return;
+  size_t mb = (w * h + 7) / 8; auto m = r.take(mb); auto c = r.take(color ? (size_t)w * h * 4 : mb);
+  if (!m || !c) return;
+  int st = (w + 15) / 16 * 2; Bytes and_(st * h * (color ? 1 : 2));
+  auto put = [&](int y0, const uint8_t* bits) { for (int i = 0; i < w * h; i++) if (bits[i / 8] >> (i % 8) & 1) and_[(y0 + i / w) * st + i % w / 8] |= 0x80 >> (i % w % 8); };
+  put(0, m); if (!color) put(h, c);
+  ICONINFO ii{FALSE, (DWORD)std::min(hx, w - 1), (DWORD)std::min(hy, h - 1), CreateBitmap(w, color ? h : h * 2, 1, 1, and_.data()), color ? CreateBitmap(w, h, 1, 32, c) : nullptr};
+  HCURSOR n = CreateIconIndirect(&ii); DeleteObject(ii.hbmMask); if (ii.hbmColor) DeleteObject(ii.hbmColor);
+  if (!n) return;
+  HCURSOR old = v.cur; bool was = v.made; v.cur = n; v.made = true; v.curVis = true; setRel(false);
+  POINT p; GetCursorPos(&p); if (WindowFromPoint(p) == v.w || WindowFromPoint(p) == v.canvas) SendMessageW(v.w, WM_SETCURSOR, (WPARAM)v.w, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+  if (was) DestroyCursor(old);
+}
+
+LRESULT CALLBACK canvasProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+  if (m == WM_NCHITTEST) return HTTRANSPARENT;
+  if (m == WM_ERASEBKGND) return 1;
+  if (m == WM_PAINT) { ValidateRect(h, nullptr); v.c->kick(); return 0; }
+  return DefWindowProcW(h, m, w, l);
+}
+LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+  switch (m) {
+    case WM_SIZE: if (v.canvas) { MoveWindow(v.canvas, 0, 0, LOWORD(l), HIWORD(l), FALSE); v.c->kick(); InvalidateRect(h, nullptr, TRUE); } return 0;
+    case WM_PAINT: {
+      PAINTSTRUCT p; HDC dc = BeginPaint(h, &p); RECT r; GetClientRect(h, &r);
+      if (!IsWindowVisible(v.canvas)) {
+        FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        HFONT f = CreateFontW(-MulDiv(15, GetDpiForWindow(h), 96), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Yu Gothic UI"); auto o = SelectObject(dc, f);
+        SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(230, 230, 230));
+        RECT q = r; int th = DrawTextW(dc, v.state.c_str(), -1, &q, DT_CENTER | DT_CALCRECT); q = {0, (r.bottom - th) / 2, r.right, r.bottom};
+        DrawTextW(dc, v.state.c_str(), -1, &q, DT_CENTER); SelectObject(dc, o); DeleteObject(f);
+      }
+      EndPaint(h, &p); return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_SETCURSOR:
+      if (LOWORD(l) != HTCLIENT) break;
+      SetCursor(v.rel ? nullptr : v.pic && v.cur ? v.cur : LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW)); return TRUE;
+    case WM_MOUSEMOVE:
+      if (!v.c->up()) return 0;
+      if (v.rel) {
+        POINT p; GetCursorPos(&p); int dx = p.x - v.anchor.x, dy = p.y - v.anchor.y; if (!dx && !dy) return 0;
+        RECT c; GetClientRect(h, &c); RECT r = picRect(c.right, c.bottom); double s = v.pic ? (double)(v.pic >> 16) / std::max(1L, r.right - r.left) : 1;
+        v.relX += dx * s; v.relY += dy * s; int ix = (int)v.relX, iy = (int)v.relY; v.relX -= ix; v.relY -= iy;
+        SetCursorPos(v.anchor.x, v.anchor.y);
+        if (ix || iy) { Wr o; o.put<uint8_t>(M_MREL).put((int16_t)ix).put((int16_t)iy); v.c->sendMsg(o.b); }
+        return 0;
+      }
+      setPos(GET_X_LPARAM(l), GET_Y_LPARAM(l)); if (nowMs() - v.lastMove >= 4) flushMove();       // otherwise the net thread's tick sends it
+      return 0;
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: button(0, true, l); return 0;
+    case WM_LBUTTONUP: button(0, false, l); return 0;
+    case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: button(1, true, l); return 0;
+    case WM_RBUTTONUP: button(1, false, l); return 0;
+    case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: button(2, true, l); return 0;
+    case WM_MBUTTONUP: button(2, false, l); return 0;
+    case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK: button(HIWORD(w) == XBUTTON1 ? 3 : 4, true, l); return TRUE;
+    case WM_XBUTTONUP: button(HIWORD(w) == XBUTTON1 ? 3 : 4, false, l); return TRUE;
+    case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {
+      int16_t d = GET_WHEEL_DELTA_WPARAM(w); Wr o; o.put<uint8_t>(M_WHEEL).put<int16_t>(m == WM_MOUSEHWHEEL ? d : 0).put<int16_t>(m == WM_MOUSEWHEEL ? d : 0); v.c->sendMsg(o.b); return 0;
+    }
+    case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE) release(); return 0;
+    case WM_CLIPBOARDUPDATE: { std::wstring s; if (v.c->up() && GetClipboardOwner() != h && clipGet(h, s) && s != v.clip) { v.clip = s; v.c->sendMsg(clipMsg(s)); } return 0; }
+    case WM_COMMAND:
+      if (LOWORD(w) == ID_FULL) fullscreen(); else if (LOWORD(w) == ID_MON) nextMon(); else if (LOWORD(w) == ID_QUIT) DestroyWindow(h);
+      return 0;
+    case WM_TIMER: {
+      static uint32_t last = nowMs(); uint32_t t = nowMs(), dt = std::max<uint32_t>(1, t - last); last = t;
+      if (v.pic && v.c->up()) {
+        Stats s = v.c->takeStats(); wchar_t b[256]; uint32_t mb = (uint32_t)((uint64_t)s.bytes * 80 / dt);     // 0.1 Mbps units... bytes*8/dt = kbps
+        wsprintfW(b, L"KaruDesk — 往復 %u ms・%u fps・%u.%u Mbps%s", s.rtt, s.frames * 1000 / dt, mb / 10000, mb / 1000 % 10, v.hwEnc ? L"" : L"（相手はCPUで圧縮中）");
+        SetWindowTextW(h, b);
+      } else SetWindowTextW(h, L"KaruDesk");
+      return 0;
+    }
+    case WM_DISPLAYCHANGE: { MONITORINFO mi{sizeof mi}; if (GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi)) v.c->setView(mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top); return 0; }
+    case WM_APP_STATE: {
+      std::unique_ptr<std::wstring> s((std::wstring*)l); if (s->empty()) return 0;
+      v.state = *s; v.pic = 0; v.buttons = 0; setRel(false); ShowWindow(v.canvas, SW_HIDE); InvalidateRect(h, nullptr, TRUE); return 0;
+    }
+    case WM_APP_SHOW: ShowWindow(v.canvas, SW_SHOWNA); v.c->kick(); return 0;
+    case WM_APP_MSG: {
+      std::unique_ptr<Bytes> b((Bytes*)l); Rd r(*b); uint8_t t = r.get<uint8_t>();
+      if (t == M_CURSOR) onCursorMsg(r);
+      else if (t == M_CLIP && r.n % 2 == 0) { v.clip.assign((const wchar_t*)r.p, r.n / 2); clipSet(h, v.clip); }
+      else if (t == M_VIDEOINFO) { r.get<uint32_t>(); v.mons = r.get<uint8_t>(); v.mon = r.get<uint8_t>(); v.hwEnc = r.get<uint8_t>(); EnableMenuItem(v.menu, ID_MON, v.mons > 1 ? MF_ENABLED : MF_GRAYED); if (!v.full) DrawMenuBar(h); }
+      else if (t == M_STATUS) { uint8_t c = r.get<uint8_t>(); if (c) SendMessageW(h, WM_APP_STATE, 0, (LPARAM) new std::wstring(c == 1 ? L"つながりましたが、相手のPCに映っている画面がありません。\nモニターの電源を確かめてください。" : L"つながりましたが、相手のPCで画面を圧縮できません。")); }
+      return 0;
+    }
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+  }
+  return DefWindowProcW(h, m, w, l);
+}
+}  // namespace
+
+int runViewer(HINSTANCE inst, const Key& psk, std::vector<std::string> brokers) {
+  Client c(psk, brokers); v.c = &c;
+  WNDCLASSW k{}; k.style = CS_DBLCLKS; k.lpfnWndProc = proc; k.hInstance = inst; k.lpszClassName = L"KaruDeskView"; k.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1)); RegisterClassW(&k);
+  WNDCLASSW q{}; q.lpfnWndProc = canvasProc; q.hInstance = inst; q.lpszClassName = L"KaruDeskCanvas"; RegisterClassW(&q);
+  v.menu = CreateMenu();
+  AppendMenuW(v.menu, MF_STRING, ID_FULL, L"全画面 (Ctrl+Alt+Shift+F)"); AppendMenuW(v.menu, MF_STRING | MF_GRAYED, ID_MON, L"次のモニター (…+M)"); AppendMenuW(v.menu, MF_STRING, ID_QUIT, L"切断 (…+Q)");
+  RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0); int W = (wa.right - wa.left) * 9 / 10, H = (wa.bottom - wa.top) * 9 / 10;
+  v.w = CreateWindowExW(0, k.lpszClassName, L"KaruDesk", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, wa.left + (wa.right - wa.left - W) / 2, wa.top + (wa.bottom - wa.top - H) / 2, W, H, nullptr, v.menu, inst, nullptr);
+  RECT r; GetClientRect(v.w, &r);
+  v.canvas = CreateWindowExW(WS_EX_NOPARENTNOTIFY, q.lpszClassName, L"", WS_CHILD, 0, 0, r.right, r.bottom, v.w, nullptr, inst, nullptr);
+  AddClipboardFormatListener(v.w); SetTimer(v.w, 1, 1000, nullptr);
+  ShowWindow(v.w, SW_SHOW);
+  v.hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyHook, inst, 0);
+  c.onState = [](const std::wstring& s) { PostMessageW(v.w, WM_APP_STATE, 0, (LPARAM) new std::wstring(s)); };
+  c.onMsg = [](const Bytes& b) { PostMessageW(v.w, WM_APP_MSG, 0, (LPARAM) new Bytes(b)); };
+  c.onTick = [] { flushMove(); };
+  c.onPicture = [](Gpu& g, ID3D11Texture2D* t, UINT s, UINT w, UINT h, uint32_t) { if (t) present(g, t, s, w, h); };
+  SendMessageW(v.w, WM_DISPLAYCHANGE, 0, 0);
+  c.start();
+  MSG m; while (GetMessageW(&m, nullptr, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
+  UnhookWindowsHookEx(v.hook);
+  c.stop();
+  return 0;
+}

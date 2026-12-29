@@ -1,0 +1,30 @@
+# Tests on a real (throwaway) Windows: the parts, the public relays, and the installed service end to end.
+$ErrorActionPreference = 'Stop'; $bad = @(); New-Item -ItemType Directory -Force logs | Out-Null
+$t = (Resolve-Path out/karutest.exe).Path; $app = (Resolve-Path out/KaruDesk.exe).Path
+function Start-T($name, [string[]]$a) { Start-Process $t -ArgumentList $a -PassThru -NoNewWindow -RedirectStandardOutput "logs/$name.txt" }
+function Done($name, $p, $sec) { if (-not $p.WaitForExit($sec * 1000)) { $p.Kill(); $script:bad += "$name (timeout)" } elseif (-not (Select-String -Quiet '^PASSED' "logs/$name.txt")) { $script:bad += $name } }
+
+$ps = [ordered]@{}
+foreach ($x in 'crypto','0','30','80','strangers') { $ps["unit-$x"] = Start-T "unit-$x" @('unit', $x) }
+$i = 0; foreach ($u in 'wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','ntfy://ntfy.sh:443/') { $i++; $ps["relay-$i"] = Start-T "relay-$i" @('signal', $u) }
+foreach ($k in $ps.Keys) { Done $k $ps[$k] 60 }
+
+# installed service, driven by the test client through the public relays
+$p = Start-Process $app '--host-install' -PassThru -Wait; if ($p.ExitCode) { $bad += 'install' }
+if ((Get-Service KaruDesk).Status -ne 'Running') { $bad += 'service not running' }
+$code = Get-Content "$env:ProgramData\KaruDesk\host.key" -Raw
+(Get-Acl "$env:ProgramData\KaruDesk\host.key").Access | Format-Table IdentityReference, FileSystemRights | Out-String | Set-Content logs/acl.txt
+if ((Get-Acl "$env:ProgramData\KaruDesk\host.key").Access | Where-Object { $_.IdentityReference -notmatch 'SYSTEM|Administrators' }) { $bad += 'key readable by others' }
+Start-Sleep 5
+$a = Get-Process KaruDesk | Sort-Object WorkingSet64; $c0 = ($a | Measure-Object CPU -Sum).Sum; Start-Sleep 10; $a | ForEach-Object Refresh; $c1 = ($a | Measure-Object CPU -Sum).Sum
+"idle: $($a.Count) processes, $([math]::Round(($a | Measure-Object WorkingSet64 -Sum).Sum/1MB,1)) MB, cpu $([math]::Round(($c1-$c0)*10,2))% of one core" | Tee-Object logs/idle.txt
+$m = Start-T 'motion' @('motion','14'); $c = Start-T 'client' @('client', $code, '12'); Done 'client' $c 40
+if (-not (Select-String -Quiet 'state: connected' logs/client.txt)) { $bad += 'no connection through the service' }
+Copy-Item "$env:ProgramData\KaruDesk\log.txt" logs/host-log.txt
+if (-not (Select-String -Quiet 'first picture' logs/client.txt)) { "::warning::no picture on this machine (it has no real display)" }
+Start-Process $app '--host-remove' -Wait
+if (Get-Service KaruDesk -ErrorAction SilentlyContinue) { $bad += 'service left behind' }
+if (Test-Path "$env:ProgramData\KaruDesk") { $bad += 'data left behind' }
+
+Get-ChildItem logs | ForEach-Object { "=== $($_.Name)"; Get-Content $_ | Where-Object { $_ -notmatch '^ok' } }
+if ($bad) { "FAILED: $($bad -join ', ')"; exit 1 }; 'all good'

@@ -1,0 +1,37 @@
+name: build
+on: { push: { branches: [main] }, workflow_dispatch: {} }
+permissions: { contents: write }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -yq g++-mingw-w64-x86-64-posix
+      - run: make -j4
+      - uses: actions/upload-artifact@v4
+        with: { name: exe, path: "out/*.exe" }
+  test:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: exe, path: out }
+      - run: ./test/windows.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: logs, path: "logs/*", if-no-files-found: ignore }
+  release:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: exe, path: out }
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          v=v$(cat VERSION)
+          gh release view "$v" >/dev/null 2>&1 && { echo "$v is already out"; exit 0; }
+          gh release create "$v" out/KaruDesk.exe --title "KaruDesk $v" --notes-file CHANGES.md --target "$GITHUB_SHA"
