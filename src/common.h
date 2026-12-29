@@ -19,7 +19,7 @@
 #include <thread>
 #include <vector>
 
-#define KARU_VERSION L"1.0.0"
+#define KARU_VERSION L"1.0.1"
 #define APP_NAME L"KaruDesk"
 
 using Bytes = std::vector<uint8_t>;
