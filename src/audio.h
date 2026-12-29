@@ -31,7 +31,7 @@ public:
   double trim() const { return trim_; }               // play this much faster (+) or slower (-)
   double hold() const { return hold_; }               // wanted delay, ms
   double delay() const { return delay_; }             // present delay, ms
-  uint32_t hidden = 0, dry = 0;                       // concealed packets, times it ran empty
+  uint32_t cuts = 0, hidden = 0, dry = 0;                       // concealed packets, times it ran empty
 private:
   bool pull(double t); void measure(double t);
   using P = std::array<int16_t, AFRAMES * 2>;
@@ -57,4 +57,4 @@ private:
   std::function<void(const Bytes&)> nack_; std::mutex m_; Jitter j_; std::atomic<uint32_t> rate_{0}, lastRx_{0};
   std::atomic<bool> stop_{false}; Event ev_; std::thread th_;
 };
-void blips(int secs, std::function<void(double)> at);      // tests
+void blips(int secs, std::function<void(double)> at, uint32_t firstMs = 500);      // tests

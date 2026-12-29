@@ -100,6 +100,25 @@ static void jitter() {
     CHECK(total > 29 * 48000 && zero < total / 200 && j.dry < 4 && jumps <= (int)(j.hidden * 2 + j.dry * 2));
   }
 }
+// Sound, ten seconds of silence, sound again: the first moments have to come out at the right pitch and in one piece
+static void onset() {
+  printf("-- sound: first moments after silence\n");
+  struct C { const char* what; int open, burst; };       // ms until the player runs; the first packets arrive together after so long
+  for (C c : {C{"player running", 0, 0}, C{"first packets bunched", 0, 80}, C{"player opens late", 250, 0}}) {
+    Jitter j; j.setBlock(10); uint32_t s = 0; double t = 0, acc = 0; std::multimap<double, uint32_t> net;
+    for (int i = 0; i < 1000; i++) net.emplace(i * 5.0 + 20 + (i & 1) * 5 + rand() % 5, ++s);
+    double again = 15000; for (int i = 0; i < 400; i++) net.emplace(std::max(again + i * 5.0 + 20 + (i & 1) * 5 + rand() % 5, again + 20 + c.burst), ++s);
+    std::vector<int16_t> o(1100), all; double t0 = 0; uint32_t c0 = 0;
+    for (; t < 17500; t += 10) {
+      while (!net.empty() && net.begin()->first <= t) { uint32_t q = net.begin()->second; int16_t d[480]; for (int i = 0; i < 240; i++) d[i * 2] = d[i * 2 + 1] = (int16_t)(8000 * sin((q * 240.0 + i) * 0.0576)); j.put(q, d, net.begin()->first); net.erase(net.begin()); }
+      if (t > 10000 && t < again + 20 + c.open) continue;       // the player is shut
+      acc += 480 * (1 + j.trim()); int n = (int)acc; acc -= n; j.read(o.data(), n, t); if (t >= again) for (int i = 0; i < n; i++) { if (!t0 && o[i * 2]) { t0 = t + i / 48.0; c0 = j.cuts; } all.push_back(o[i * 2]); }
+    }
+    size_t b = 0; while (b < all.size() && !all[b]) b++;
+    int bad = 0, zero = 0; double lead = t0 - again - 20; uint32_t cuts = j.cuts - c0; for (size_t i = b + 200; i < b + 48000 && i + 2 < all.size(); i++) { double e = all[i + 1] * 2 * cos(0.0576) - all[i] - all[i + 2]; bad += std::fabs(e) > 60; zero += !all[i] && !all[i + 1]; }      // a clean sine obeys this
+    printf("   %s: starts after %.0f ms, cut %u times, %.1f ms damaged, %d empty\n", c.what, lead, cuts, bad / 48.0, zero); CHECK(cuts < 2 && bad < 48 * 6 && zero < 10);
+  }
+}
 static void tone(int secs) {          // almost inaudible (-66 dB): exercises playback
   AudioRx rx([](const Bytes&) {}); uint32_t s = 0; double t0 = nowUs();
   while (nowUs() - t0 < secs * 1e6) { while (s * 5000.0 < nowUs() - t0) { Wr w; w.put(++s).put<uint32_t>(48000); for (uint32_t i = 0; i < AFRAMES; i++) { int16_t x = (int16_t)(16 * sin((s * 240.0 + i) * 6.2831853 * 1000 / 48000)); w.put(x).put(x); } rx.onPacket(w.b.data(), w.b.size()); } Sleep(2); }
@@ -185,8 +204,17 @@ int wmain(int n, wchar_t** a) {
     if (all || p == "crypto") { crypto(); pake(); update(); }
     for (int l : {0, 30, 80}) if (all || p == std::to_string(l)) session(l);
     if (all || p == "strangers") strangers();
-    if (all || p == "jitter") jitter(); }
+    if (all || p == "jitter") { jitter(); onset(); } }
   else if (cmd == "view") { Key k; if (!codeToKey(arg(2), k)) return 2; for (int i = 3; i < n; i++) br.push_back(arg(i)); return runViewer(GetModuleHandleW(nullptr), k, br); }
+  else if (cmd == "onset") {         // the first sound after eight seconds of silence, five times
+    Key k = hmac("lag", 3, newCode().data(), 25); HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr); std::thread h([&] { runHost(k, stop, br, false); });
+    std::mutex m; std::vector<double> in; double hush = 0; Client c(k, br); c.setView(640, 360);
+    c.onHeard = [&](const float* d, uint32_t n, uint32_t rate, double q) { double t = nowUs() / 1000 + q; Lock l(m); for (uint32_t i = 0; i < n; i++) if (std::fabs(d[i * 2]) > 0.0008f) { double x = t + i * 1000.0 / rate; if (x - hush > 200) in.push_back(x); hush = x; } };
+    c.start(); for (int i = 0; i < 300 && !c.up(); i++) Sleep(100); CHECK(c.up()); Sleep(1000);
+    for (int r = 0; r < 6; r++) { std::vector<double> out; { Lock l(m); in.clear(); } blips(3, [&](double t) { Lock l(m); out.push_back(t); }, 60); Sleep(600);
+      { Lock l(m); printf("%s", r ? "after silence:" : "very first:   "); for (double a : out) { double g = -1; for (double b : in) if (b > a - 5 && b - a < 900) { g = b - a; break; } printf(" %.0f", g); } printf(" ms\n"); } fflush(stdout); Sleep(8000); }
+    c.stop(); SetEvent(stop); h.join();
+  }
   else if (cmd == "lag") {           // sound delay inside one PC: from one program's speaker output to ours
     Key k = hmac("lag", 3, newCode().data(), 25); HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr); std::thread h([&] { runHost(k, stop, br, false); });
     std::mutex m; std::vector<double> out, in; double hush = 0; Client c(k, br); c.setView(640, 360);

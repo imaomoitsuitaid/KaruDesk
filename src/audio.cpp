@@ -113,7 +113,7 @@ void Jitter::measure(double t) {
   std::sort(v.begin(), v.end()); base_ = v.front(); size_t n = v.size();
   double worst = v[n - 1 - std::min<size_t>(n / 900, 2)] - base_;       // all but a rare straggler
   double want = std::clamp(std::max(worst, n < 200 ? 10.0 : 0.0) + block_ + 2 + floor_, 10.0, 220.0);
-  hold_ = want > hold_ ? want : std::max(want, hold_ - 0.1);      // up at once, down slowly
+  hold_ = want > hold_ ? want : n < 400 ? hold_ : std::max(want, hold_ - 0.1);      // up at once, down slowly, and not from a few packets after silence
 }
 std::vector<uint32_t> Jitter::missing(double t) {
   std::vector<uint32_t> r;
@@ -134,8 +134,10 @@ bool Jitter::pull(double t) {
   if (it != q_.end()) { a = it->second; q_.erase(it); gap_ = 0; }
   else { a = last_; for (size_t i = 0; i < a.size(); i++) a[i] = (int16_t)(a[a.size() - 1 - (i ^ 1)] * (1.0 - (double)i / a.size())); hidden++; if (next_ > top_) lost_.insert(next_); fade_ = 1; last_ = cur_ = a; next_++; return true; }
   next_++;
-  if (t - base_ - next_ * ms_ - hold_ > 12 && q_.count(next_)) {      // far behind: drop one packet, blended
-    P& b = q_[next_]; for (size_t i = 0; i < a.size(); i++) { double w = (double)(i / 2) / AFRAMES; a[i] = (int16_t)(a[i] * (1 - w) + b[i] * w); } q_.erase(next_++);
+  double over = t - base_ - next_ * ms_ - hold_;
+  if (over > 12) {                                    // far behind: catch up in one step, blended
+    uint32_t to = std::min(next_ + (uint32_t)(over / ms_) - 1, top_); while (to > next_ && !q_.count(to)) to--;
+    if (q_.count(to)) { cuts++; P& b = q_[to]; for (size_t i = 0; i < a.size(); i++) { double w = (double)(i / 2) / AFRAMES; a[i] = (int16_t)(a[i] * (1 - w) + b[i] * w); } q_.erase(q_.begin(), q_.upper_bound(to)); next_ = to + 1; }
   }
   if (fade_) { for (size_t i = 0; i < 128 && i < a.size(); i++) a[i] = (int16_t)(a[i] * ((double)(i / 2) / 64)); fade_ = 0; }
   last_ = cur_ = a; return true;
@@ -184,7 +186,7 @@ void AudioRx::tick() {
 }
 bool AudioRx::render() {
   std::wstring id; auto d = output(&id); if (!d) return false;
-  uint32_t rate = rate_; ComPtr<IAudioClient> c; ComPtr<IAudioRenderClient> rc; UINT32 size = 0, period = 0; WAVEFORMATEX* f = nullptr;
+  uint32_t rate = 0; ComPtr<IAudioClient> c; ComPtr<IAudioRenderClient> rc; UINT32 size = 0, period = 0; WAVEFORMATEX* f = nullptr;
   HRESULT h = d->Activate(kClient3, CLSCTX_ALL, nullptr, (void**)c.GetAddressOf()); bool three = SUCCEEDED(h);      // Windows 10: the shortest period the driver allows
   if (!three) h = d->Activate(kClient, CLSCTX_ALL, nullptr, (void**)c.GetAddressOf());
   if (SUCCEEDED(h)) h = c->GetMixFormat(&f);
@@ -206,12 +208,13 @@ bool AudioRx::render() {
   if (SUCCEEDED(h)) h = c->GetService(kRen, (void**)rc.GetAddressOf());
   if (SUCCEEDED(h)) h = c->Start();
   if (FAILED(h)) { logf("audio output %08lx", h); return false; }
-  uint32_t spare = dr * 2 / 1000, chk = nowMs(), empty = 0; bool first = true; std::vector<float> buf; Resampler rs(std::min(1.0, (double)dr / rate) * 0.97);
+  uint32_t spare = dr * 2 / 1000, chk = nowMs(), empty = 0; bool first = true; std::vector<float> buf; std::unique_ptr<Resampler> rs;
   logf("audio output: %u Hz, %.1f ms at a time", dr, period * 1000.0 / dr); { Lock l(m_); j_.setBlock(period * 1000.0 / dr); }
-  while (!stop_ && rate_ == rate) {
+  // Stays open through silence: opening it takes a quarter of a second, which would delay and garble the next sound
+  while (!stop_) {
     ev_.wait(100);
     uint32_t t = nowMs();
-    if (t - lastRx_ > 5000) break;                    // nothing is playing over there: let the device sleep
+    if (rate_ != rate) { rate = rate_; rs = std::make_unique<Resampler>(std::min(1.0, (double)dr / rate) * 0.97); }
     if (t - chk > 1000) { chk = t; std::wstring now; if (!output(&now) || now != id) return true; }
     UINT32 pad; if (FAILED(c->GetCurrentPadding(&pad))) return true;
     if (!pad && !first && ++empty % 3 == 0) spare = std::min(spare + dr / 1000, dr / 50);       // this PC was late: queue a little more
@@ -220,7 +223,8 @@ bool AudioRx::render() {
     if (!n) continue;
     if (FAILED(rc->GetBuffer(n, &p))) return true;
     buf.resize(n * 2); double tr; { Lock l(m_); tr = j_.trim(); }
-    rs.run(buf.data(), n, (double)rate / dr * (1 + tr), [&](int16_t* o, uint32_t k) { Lock l(m_); j_.read(o, k, nowUs() / 1000); });
+    if (!rs) std::fill(buf.begin(), buf.end(), 0.f);
+    else rs->run(buf.data(), n, (double)rate / dr * (1 + tr), [&](int16_t* o, uint32_t k) { Lock l(m_); j_.read(o, k, nowUs() / 1000); });
     if (heard) heard(buf.data(), n, dr, pad * 1000.0 / dr);
     auto o = (float*)p; memset(o, 0, (size_t)n * ch * 4);
     if (!silent) for (UINT32 i = 0; i < n; i++) { if (ch == 1) o[i] = (buf[i * 2] + buf[i * 2 + 1]) / 2; else { o[i * ch] = buf[i * 2]; o[i * ch + 1] = buf[i * 2 + 1]; } }
@@ -233,7 +237,6 @@ void AudioRx::loop() {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   DWORD ix = 0; HANDLE t = AvSetMmThreadCharacteristicsW(L"Pro Audio", &ix);
   while (!stop_) {
-    if (!rate_ || nowMs() - lastRx_ > 1000) { Sleep(10); continue; }
     if (!render()) for (int i = 0; i < 20 && !stop_; i++) Sleep(50);
   }
   if (t) AvRevertMmThreadCharacteristics(t);
@@ -242,13 +245,13 @@ void AudioRx::loop() {
 
 #ifdef KARU_TEST
 // One very quiet 4 ms blip a second through the normal Windows mixer; tells when each would leave the speaker
-void blips(int secs, std::function<void(double)> at) {
+void blips(int secs, std::function<void(double)> at, uint32_t firstMs) {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED); auto d = output(nullptr); if (!d) return; ComPtr<IAudioClient> c; ComPtr<IAudioRenderClient> rc; Event ev; UINT32 size, pad; WAVEFORMATEX* f = nullptr;
   if (FAILED(d->Activate(kClient, CLSCTX_ALL, nullptr, (void**)c.GetAddressOf())) || FAILED(c->GetMixFormat(&f)) || f->wBitsPerSample != 32) return;
   uint32_t dr = f->nSamplesPerSec, ch = f->nChannels; if (FAILED(c->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 200000, 0, f, nullptr)) || FAILED(c->SetEventHandle(ev.h)) || FAILED(c->GetBufferSize(&size)) || FAILED(c->GetService(kRen, (void**)rc.GetAddressOf())) || FAILED(c->Start())) return;
-  uint64_t n = 0; while (n < (uint64_t)dr * secs) {
+  uint32_t f0 = dr * firstMs / 1000; uint64_t n = 0; while (n < (uint64_t)dr * secs) {
     ev.wait(100); if (FAILED(c->GetCurrentPadding(&pad))) return; UINT32 k = std::min(size, dr / 50); k = k > pad ? k - pad : 0; BYTE* p; if (!k || FAILED(rc->GetBuffer(k, &p))) continue; auto o = (float*)p; double t = nowUs() / 1000 + pad * 1000.0 / dr;
-    for (UINT32 i = 0; i < k; i++, n++) { uint32_t w = n % dr; float x = w > dr / 2 && w <= dr / 2 + dr / 250 ? (float)(0.002 * sin(w * 6.2831853 * 1000 / dr)) : 0; if (w == dr / 2 + 1) at(t + i * 1000.0 / dr); for (uint32_t q = 0; q < ch; q++) *o++ = x; }
+    for (UINT32 i = 0; i < k; i++, n++) { uint32_t w = n % dr; float x = w > f0 && w <= f0 + dr / 250 ? (float)(0.002 * sin(w * 6.2831853 * 1000 / dr)) : 0; if (w == f0 + 1) at(t + i * 1000.0 / dr); for (uint32_t q = 0; q < ch; q++) *o++ = x; }
     rc->ReleaseBuffer(k, 0);
   }
   c->Stop();
