@@ -43,12 +43,30 @@ static std::string loadCode() {
 enum { WM_APP_PAIRED = WM_APP + 20, WM_APP_DIGITS, WM_APP_UPDATED };
 // The viewer's own copy replaces itself in the background; the installed copy in Program Files is the service's job.
 static void selfUpdate(HWND h) {
-  std::thread([h] {
+  std::thread([h] {      // h may be null: then the new version is used from the next start on
     std::wstring self = selfPath(); DeleteFileW((self + L".old").c_str()); if (!_wcsicmp(self.c_str(), installedExe().c_str())) return;
     Release r; CreateDirectoryW(savedPath().c_str(), nullptr); std::wstring f = savedPath() + L"\\KaruDesk-new.exe";
     if (!latestRelease(r) || !newer(r.version, KARU_VER) || !downloadRelease(r, f)) return;
-    bool ok = swapExe(self, f); DeleteFileW(f.c_str()); if (ok) PostMessageW(h, WM_APP_UPDATED, 0, 0);
+    bool ok = swapExe(self, f); DeleteFileW(f.c_str()); if (ok && h) PostMessageW(h, WM_APP_UPDATED, 0, 0);
   }).detach();
+}
+// After the first connection: a copy in a place of its own, and an icon on the desktop and in the start menu that connects straight away
+static std::wstring ownCopy() { return savedPath() + L"\\KaruDesk.exe"; }
+static void makeIcons() {
+  std::wstring own = ownCopy(), self = selfPath(); if (!_wcsicmp(self.c_str(), installedExe().c_str())) self = installedExe();
+  if (_wcsicmp(own.c_str(), self.c_str())) { std::string have = fileVersion(own); if ((have.empty() || newer(KARU_VER, have)) && !swapExe(own, self)) return; }
+  CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  for (int f : {CSIDL_DESKTOPDIRECTORY, CSIDL_PROGRAMS}) {
+    wchar_t d[MAX_PATH]; if (FAILED(SHGetFolderPathW(nullptr, f, nullptr, 0, d))) continue;
+    std::wstring mark = savedPath() + (f == CSIDL_PROGRAMS ? L"\\icon2" : L"\\icon1"); if (GetFileAttributesW(mark.c_str()) != INVALID_FILE_ATTRIBUTES) continue;      // made once; if it was deleted, that was on purpose
+    IShellLinkW* s = nullptr; IPersistFile* p = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&s))) {
+      s->SetPath(own.c_str()); s->SetArguments(L"--connect"); s->SetDescription(L"前のPCにすぐつなぐ"); s->SetIconLocation(own.c_str(), 0);
+      if (SUCCEEDED(s->QueryInterface(IID_IPersistFile, (void**)&p))) { if (SUCCEEDED(p->Save((std::wstring(d) + L"\\KaruDesk（つなぐ）.lnk").c_str(), TRUE))) writeFile(mark, "1", 1); p->Release(); }
+      s->Release();
+    }
+  }
+  CoUninitialize();
 }
 static HWND gEdit, gState, gGoBtn, gOther, gHint; static std::string gGo, gSaved; static bool gEnter; static std::atomic<bool> gCancel{false}; static std::thread gPairT;
 static void elevate(HWND h) {
@@ -195,7 +213,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
   if (cmd == L"--host-install") { std::string c; std::wstring e; return hostInstall(c, e) ? 0 : 1; }      // same as the button, for scripts (administrator)
   if (cmd == L"--host-remove") { hostRemove(); return 0; }
   if (cmd == L"--host-settings") { hostWindow(); return 0; }
-  startWindow();
-  Key k; if (!gGo.empty() && codeToKey(gGo, k)) { logOpen(savedPath() + L"\\log.txt"); return runViewer(inst, k, {}); }
+  Key k;
+  if (cmd == L"--connect" && codeToKey(loadCode(), k)) { gGo = loadCode(); selfUpdate(nullptr); } else startWindow();
+  if (!gGo.empty() && codeToKey(gGo, k)) { logOpen(savedPath() + L"\\log.txt"); std::thread(makeIcons).detach(); return runViewer(inst, k, {}); }
   return 0;
 }
