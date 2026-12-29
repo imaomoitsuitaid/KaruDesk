@@ -24,6 +24,25 @@ static void crypto() {
   bool survived = true; for (int i = 0; i < 20000; i++) { Bytes z = h.build(); z.resize(rand() % (z.size() + 1)); if (!z.empty()) z[rand() % z.size()] ^= (uint8_t)rand(); q.parse(z); } CHECK(survived);
 }
 
+static void codec() {
+  printf("-- 300 pictures through the encoder and the decoder\n"); mfInit();
+  Gpu g; if (!g.init(nullptr)) { CHECK(!"gpu"); return; }
+  UINT W = 1280, H = 720; Encoder e; Decoder d; std::mutex m; std::deque<Bytes> q; int out = 0, in = 0; std::atomic<int> encoded{0}; Event ev;
+  bool ok = e.open(g, W, H, 6000000, [&](Bytes&& b, bool, uint32_t) { { Lock l(m); q.push_back(std::move(b)); } encoded++; ev.set(); }); CHECK(ok); if (!ok) return;
+  CHECK(d.open(g)); ComPtr<ID3D11Texture2D> t[6]; D3D11_TEXTURE2D_DESC td{W, H, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_VIDEO_ENCODER, 0, 0};
+  for (auto& x : t) if (FAILED(g.dev->CreateTexture2D(&td, nullptr, &x))) { td.BindFlags = D3D11_BIND_RENDER_TARGET; g.dev->CreateTexture2D(&td, nullptr, &x); }
+  CHECK(t[5]); if (!t[5]) return;
+  Bytes px(W * H * 3 / 2, 128); double t0 = nowUs(); uint32_t w = 0, h = 0; bool dec = true;
+  auto pull = [&] { std::deque<Bytes> k; { Lock l(m); k.swap(q); } for (auto& b : k) dec &= d.decode(b.data(), b.size(), [&](ID3D11Texture2D*, UINT, UINT pw, UINT ph) { out++; w = pw; h = ph; }); };
+  for (; in < 300; in++) {
+    for (UINT y = 0; y < H; y++) memset(&px[y * W], 16 + (y + in * 3) % 200, W);
+    g.ctx->UpdateSubresource(t[in % 6].Get(), 0, nullptr, px.data(), W, 0); if (!e.ready(1000) || !e.encode(t[in % 6].Get(), in == 0, nowMs())) break; pull();
+  }
+  waitFor([&] { pull(); return out >= in; }, 1500);
+  printf("   %s, %d in, %d encoded, %d decoded %ux%u, %.1f ms each\n", e.hw ? "gpu" : "software", in, encoded.load(), out, w, h, (nowUs() - t0) / 1000 / std::max(1, in));
+  CHECK(in == 300 && dec); CHECK(out >= 298 && w == W && h == H);
+}
+
 struct Pair {
   Session h, c; Key kh, kc;
   Pair(const Key& a, const Key& b) : kh(a), kc(b) {}
@@ -104,6 +123,7 @@ int wmain(int n, wchar_t** a) {
     if (all || p == "crypto") crypto();
     for (int l : {0, 30, 80}) if (all || p == std::to_string(l)) session(l);
     if (all || p == "strangers") strangers(); }
+  else if (cmd == "codec") codec();
   else if (cmd == "signal") for (int i = 2; i < n; i++) signalTest(arg(i));
   else if (cmd == "host" || cmd == "client") {            // host|client CODE SECONDS [broker...]
     Key k; if (!codeToKey(arg(2), k)) return 2; int secs = atoi(arg(3).c_str()); for (int i = 4; i < n; i++) br.push_back(arg(i));

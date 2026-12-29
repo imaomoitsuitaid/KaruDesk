@@ -191,7 +191,7 @@ bool Encoder::drain() {      // one ProcessOutput; for the sync encoder "needs m
     return true;
   }
   if (FAILED(h)) { if (h != MF_E_TRANSFORM_NEED_MORE_INPUT) logf("encoder output %08lx", h); return false; }
-  ComPtr<IMFSample> s; if (own) s = own; else s.Attach(o.pSample);
+  ComPtr<IMFSample> s; if (own) s = own; else *s.GetAddressOf() = o.pSample;      // take over the reference (MinGW's Attach adds one, which leaks)
   UINT32 key = 0; s->GetUINT32(MFSampleExtension_CleanPoint, &key);
   LONGLONG tm = 0; s->GetSampleTime(&tm);
   uint32_t ts = nowMs();
@@ -292,7 +292,7 @@ bool Decoder::decode(const uint8_t* p, size_t n, const std::function<void(ID3D11
     if (h == MF_E_TRANSFORM_NEED_MORE_INPUT) { if (fed) return true; continue; }
     if (h == MF_E_TRANSFORM_STREAM_CHANGE) { if (!setOut()) return false; continue; }
     if (FAILED(h)) { logf("decoder output %08lx", h); return false; }
-    ComPtr<IMFSample> r; if (own) r = own; else r.Attach(o.pSample);
+    ComPtr<IMFSample> r; if (own) r = own; else *r.GetAddressOf() = o.pSample;      // see above; a leaked sample stalls the decoder's pool
     ComPtr<IMFMediaBuffer> ob; if (!r || FAILED(r->GetBufferByIndex(0, &ob))) continue;
     ComPtr<IMFDXGIBuffer> db; ComPtr<ID3D11Texture2D> tex; UINT sl = 0;
     if (SUCCEEDED(ob.As(&db)) && SUCCEEDED(db->GetResource(IID_PPV_ARGS(&tex)))) { db->GetSubresourceIndex(&sl); out(tex.Get(), sl, w_, h_); continue; }

@@ -6,6 +6,7 @@ function Done($name, $p, $sec) { if (-not $p.WaitForExit($sec * 1000)) { $p.Kill
 
 $ps = [ordered]@{}
 foreach ($x in 'crypto','0','30','80','strangers') { $ps["unit-$x"] = Start-T "unit-$x" @('unit', $x) }
+$ps['codec'] = Start-T 'codec' @('codec')
 $i = 0; foreach ($u in 'wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','ntfy://ntfy.sh:443/') { $i++; $ps["relay-$i"] = Start-T "relay-$i" @('signal', $u) }
 foreach ($k in $ps.Keys) { Done $k $ps[$k] 60 }
 
@@ -27,4 +28,5 @@ if (Get-Service KaruDesk -ErrorAction SilentlyContinue) { $bad += 'service left 
 if (Test-Path "$env:ProgramData\KaruDesk") { $bad += 'data left behind' }
 
 Get-ChildItem logs | ForEach-Object { "=== $($_.Name)"; Get-Content $_ | Where-Object { $_ -notmatch '^ok' } }
+Get-Content logs/codec.txt, logs/idle.txt | Where-Object { $_ -match "decoded|encoder|idle" } | ForEach-Object { "::notice::$_" }
 if ($bad) { "FAILED: $($bad -join ', ')"; exit 1 }; 'all good'
