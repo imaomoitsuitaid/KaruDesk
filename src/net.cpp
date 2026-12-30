@@ -316,7 +316,7 @@ void Session::timers(uint32_t t) {
   if (!host_ && !probing_ && t - lastRx_ > 1500) {   // path went quiet: look for another one
     probing_ = true; firstPong_ = 0; paths_.clear(); t0_ = t;
   }
-  if (!probing_ || host_) if (t - lastPing_ >= 100) { lastPing_ = t; Addr a; { Lock l(addrM_); a = active_; } ping(a, 1); }
+  if (!probing_ || host_) if (t - lastPing_ >= (!host_ && hot && t - hot < 1000 ? 20u : 100u)) { lastPing_ = t; Addr a; { Lock l(addrM_); a = active_; } ping(a, 1); }
   if (ackDue_) {
     ackDue_ = false; uint64_t sack = 0;
     for (auto& [q, s] : in_) if (q > inNext_ && q - inNext_ - 1 < 64) sack |= 1ull << (q - inNext_ - 1);

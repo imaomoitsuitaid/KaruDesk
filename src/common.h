@@ -31,6 +31,7 @@ using Lock = std::lock_guard<std::mutex>;
 // ---- util.cpp
 uint32_t nowMs();                 // monotonic, milliseconds
 double nowUs();                   // monotonic, microseconds
+struct FastTimers { FastTimers(); ~FastTimers(); };      // while one exists, short waits end when they should: Windows otherwise wakes a program only every 15.6 ms
 void logOpen(const std::wstring& path);
 void logf(const char* fmt, ...);
 std::wstring widen(const std::string& s);

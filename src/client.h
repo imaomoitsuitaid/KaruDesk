@@ -5,7 +5,7 @@
 #include "signal.h"
 #include "video.h"
 
-struct Stats { uint32_t frames = 0, bytes = 0, rtt = 0, lost = 0; double decodeMs = 0; };
+struct Stats { uint32_t frames = 0, bytes = 0, rtt = 0, lost = 0, sway = 0 /* longest hold-up on the way, ms */; double decodeMs = 0; };
 
 // Connection to the controlled PC, without any window. Reconnects by itself until stopped.
 class Client {
@@ -14,9 +14,10 @@ public:
   ~Client() { stop(); }
   void start();
   void stop();
-  void sendMsg(const Bytes& m) { Lock l(sM_); if (s_ && s_->connected()) s_->sendMsg(m); }
-  void sendPkt(Pkt t, const Bytes& b) { Lock l(sM_); if (s_ && s_->connected()) s_->send(t, b.data(), b.size()); }
+  void sendMsg(const Bytes& m) { Lock l(sM_); if (s_ && s_->connected()) { s_->hot = nowMs(); s_->sendMsg(m); } }
+  void sendPkt(Pkt t, const Bytes& b) { Lock l(sM_); if (s_ && s_->connected()) { s_->hot = nowMs(); s_->send(t, b.data(), b.size()); } }
   void setView(int w, int h) { view_ = (uint32_t)w << 16 | (uint32_t)h; sendView(); }
+  void setCap(uint32_t bps) { cap_ = bps; }      // the most the picture may use; 0: whatever fits
   void setAudio(bool on) { audioOn_ = on; sendMsg({M_AUDIO, (uint8_t)on, 1 /* understands doubled packets */}); }
   bool playAudio = true;                          // false: receive only (tests)
   std::function<void(const int16_t*, uint32_t)> onSound;
@@ -40,7 +41,7 @@ private:
   std::mutex sM_; std::shared_ptr<Session> s_; std::unique_ptr<VideoRx> rx_;
   std::mutex qM_; std::deque<Frame> fq_; Event q_; std::atomic<bool> flush_{false};
   std::atomic<bool> stop_{false}, up_{false}, needKey_{false}; Event stopEv_, retry_; std::thread th_, dec_;
-  std::atomic<uint32_t> view_{0}; std::atomic<bool> audioOn_{true};
+  std::atomic<uint32_t> view_{0}, cap_{0}; std::atomic<bool> audioOn_{true};
   std::mutex stM_; Stats st_;
 };
 

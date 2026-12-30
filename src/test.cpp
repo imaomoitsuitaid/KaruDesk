@@ -167,6 +167,27 @@ static void session(uint32_t loss) {
   p.c.stop(true, 1); CHECK(waitFor([&] { return p.h.dead() && p.h.bye; }, 1000));
   p.h.stop(false);
 }
+static void waits() {                 // how long short waits really take, without and with FastTimers
+  auto run = [](double* o) { std::vector<double> x; for (int i = 0; i < 100; i++) { double t = nowUs(); Sleep(1); x.push_back((nowUs() - t) / 1000); } std::sort(x.begin(), x.end()); o[0] = x[50]; o[1] = x[95]; };
+  // the host's frame gate: a picture every 16.7 ms, taken only when at least 15 ms have passed since the last one
+  auto gate = [](double* o) { double t0 = nowUs(), last = 0; int64_t seen = -1; std::vector<double> g; while (nowUs() - t0 < 3e6) { double t = nowUs(); if (t - last < 15000) { Sleep(1); continue; } int64_t f = (int64_t)((t - t0) / 16667); if (f == seen) { double nx = t0 + (f + 1) * 16667.0; while (nowUs() < nx) YieldProcessor(); f++; } if (last) g.push_back((nowUs() - last) / 1000); seen = f; last = nowUs(); } std::sort(g.begin(), g.end()); o[0] = g.size() / 3.0; o[1] = g[g.size() * 95 / 100]; };
+  double a[4], b[4]; run(a); gate(a + 2); { FastTimers f; run(b); gate(b + 2); }
+  printf("-- short waits\n   Sleep(1): %.1f ms (p95 %.1f), with FastTimers %.1f (p95 %.1f)\n   pictures taken: %.0f a second, longest gap (p95) %.1f ms; with FastTimers %.0f, %.1f ms\n", a[0], a[1], b[0], b[1], a[2], a[3], b[2], b[3]);
+  CHECK(b[0] < 4 && b[2] > 50);
+}
+static void governor() {              // the host's own rate control, steered from this side, for each limit
+  printf("-- picture limit\n");
+  for (uint32_t cap : {0u, 5000000u, 2500000u}) {
+    Key k = hmac("a", 1, "b", 1); Pair p(k, k); std::unique_ptr<VideoTx> tx; std::atomic<bool> up{false}; std::atomic<uint32_t> bytes{0}; Governor g;
+    p.h.onUp = [&] { tx = std::make_unique<VideoTx>(p.h); up = true; }; p.h.onPkt = [&](Pkt t, const uint8_t* d, size_t n) { if (t == FEEDBACK) tx->onFeedback(d, n); };
+    p.c.onPkt = [&](Pkt t, const uint8_t*, size_t n) { if (t == VIDEO) { g.bytes += (uint32_t)n; bytes += (uint32_t)n; } }; uint32_t fb = 0;
+    p.c.onTick = [&] { if (nowMs() - fb >= 100) { fb = nowMs(); uint32_t a, e; p.c.takeRxCounts(a, e); Wr w; w.put(a).put(e).put(g.report(cap, fb, 0)); p.c.send(FEEDBACK, w.b.data(), w.b.size()); } };
+    p.go(); CHECK(waitFor([&] { return p.c.connected() && p.h.connected() && up; }, 4000)); if (!up) return;
+    double t0 = nowUs(), mark = 0; uint32_t b0 = 0; for (int i = 0; i < 480; i++) { if (i == 180) { b0 = bytes; mark = nowUs(); } Frame f; f.id = i + 1; f.key = !i; f.ts = nowMs(); f.d.resize(tx->bitrate() / 480); tx->push(std::move(f)); while (nowUs() - t0 < (i + 1) * 16667.0) Sleep(1); }
+    double mbps = (bytes - b0) * 8.0 / (nowUs() - mark); printf("   limit %.1f: %.2f Mbps\n", cap / 1e6, mbps); if (cap) CHECK(mbps < cap / 1e6 * 1.1 && mbps > cap / 1e6 * 0.4); else CHECK(mbps > 9);
+    p.c.stop(true, 1); p.h.stop(false);
+  }
+}
 static void strangers() {
   printf("-- wrong key, garbage, replay\n");
   { Pair p(hmac("a", 1, "b", 1), hmac("a", 1, "c", 1)); p.go(); Sleep(2500); CHECK(!p.c.connected() && !p.h.connected()); p.c.stop(false); p.h.stop(false); }
@@ -203,6 +224,8 @@ int wmain(int n, wchar_t** a) {
     std::string p = arg(2); bool all = p.empty();
     if (all || p == "crypto") { crypto(); pake(); update(); }
     for (int l : {0, 30, 80}) if (all || p == std::to_string(l)) session(l);
+    if (all || p == "waits") waits();
+    if (all || p == "governor") governor();
     if (all || p == "strangers") strangers();
     if (all || p == "jitter") { jitter(); onset(); } }
   else if (cmd == "view") { Key k; if (!codeToKey(arg(2), k)) return 2; for (int i = 3; i < n; i++) br.push_back(arg(i)); return runViewer(GetModuleHandleW(nullptr), k, br); }
@@ -239,11 +262,12 @@ int wmain(int n, wchar_t** a) {
       Client c(k, br); std::mutex m; std::vector<uint32_t> lat; std::atomic<int> msgs{0};
       c.onState = [](const std::wstring& s) { logf("state: %s", s.empty() ? "connected" : narrow(s).c_str()); };
       c.onMsg = [&](const Bytes& b) { msgs++; if (b[0] == M_VIDEOINFO || b[0] == M_STATUS) logf("msg %d (%zu bytes)", b[0], b.size()); };
-      c.onPicture = [&](Gpu&, ID3D11Texture2D*, UINT, UINT w, UINT h, uint32_t cap) { static bool f = false; if (!f) { f = true; logf("first picture %ux%u", w, h); } if (cap) { Lock l(m); lat.push_back(nowMs() - cap); } };
+      c.onPicture = [&](Gpu&, ID3D11Texture2D*, UINT, UINT w, UINT h, uint32_t cap) { static bool f = false; if (!f) { f = true; logf("first picture %ux%u", w, h); } static UINT pw = w; if (w != pw) { pw = w; logf("picture is now %ux%u", w, h); } if (cap) { Lock l(m); lat.push_back(nowMs() - cap); } };
       std::atomic<uint32_t> snd{0}, peak{0}, cross{0}; c.playAudio = false;      // playing it here would be captured again
       c.onSound = [&](const int16_t* d, uint32_t n) { static int16_t pv = 0; snd++; for (uint32_t i = 0; i < n; i++) { int16_t x = d[i * 2]; peak = std::max<uint32_t>(peak, (uint32_t)abs(x)); cross += pv < 0 && x >= 0; pv = x; } };
       c.setView(1920, 1080); c.start();
       for (int i = 0; i < secs; i++) {
+        if (i == 7 && secs < 20) { logf("asking for a smaller picture"); c.setCap(2500000); c.setView(640, 360); }
         double p = cpuMs(); Sleep(1000); Stats s = c.takeStats(); Lock l(m); std::sort(lat.begin(), lat.end());
         logf("%u fps, %.2f Mbps, rtt %u ms, lost %u, decode %.1f ms, capture-to-decoded median %d / p95 %d ms, cpu %.1f%%", s.frames, s.bytes * 8 / 1e6, s.rtt, s.lost, s.frames ? s.decodeMs / s.frames : 0, lat.empty() ? -1 : (int)lat[lat.size() / 2], lat.empty() ? -1 : (int)lat[lat.size() * 95 / 100], (cpuMs() - p) / 10); lat.clear();
         if (snd) logf("  sound: %u packets, peak %u, about %u Hz", snd.exchange(0), peak.exchange(0), cross.exchange(0));

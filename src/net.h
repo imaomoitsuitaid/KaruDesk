@@ -41,6 +41,7 @@ public:
   std::function<void()> onUp, onTick;               // onTick: about every 5 ms while connected
   std::function<void(Pkt, const uint8_t*, size_t)> onPkt;
   std::function<void(const Bytes&)> onMsg;
+  std::atomic<uint32_t> hot{0};                     // client: time of the last input; for a moment after it we ping often, so a Wi-Fi radio does not doze before the answer
   std::atomic<uint32_t> lastFrame{0};               // host: newest frame id, advertised in pings
 private:
   void loop();

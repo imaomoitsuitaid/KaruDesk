@@ -22,19 +22,19 @@ void Client::run() {
       [this](Frame&& f) { { Lock l(qM_); if (f.key) fq_.clear(); fq_.push_back(std::move(f)); } q_.set(); });
     auto au = std::make_shared<AudioRx>([p = s.get()](const Bytes& b) { p->send(ANACK, b.data(), b.size()); }, playAudio, [&](AudioRx& a) { a.tap = onSound; a.silent = !!onHeard; a.heard = onHeard; }); AudioRx* ap = au.get();
     VideoRx* rp = rx.get(); Session* sp = s.get();
-    auto fbT = std::make_shared<uint32_t>(0);
+    auto fbT = std::make_shared<uint32_t>(0); auto gov = std::make_shared<Governor>();
     s->onUp = [this] { up_ = true; };
-    s->onPkt = [this, rp, ap](Pkt t, const uint8_t* p, size_t n) { if (t == AUDIO) { if (audioOn_) ap->onPacket(p, n); } else if (t == VIDEO) { rp->onVideo(p, n); Lock l(stM_); st_.bytes += (uint32_t)n; } };
+    s->onPkt = [this, rp, ap, gov](Pkt t, const uint8_t* p, size_t n) { if (t == AUDIO) { if (audioOn_) ap->onPacket(p, n); } else if (t == VIDEO) { rp->onVideo(p, n); gov->bytes += (uint32_t)n; Lock l(stM_); st_.bytes += (uint32_t)n; } };
     s->onMsg = [this](const Bytes& m) { if (onMsg) onMsg(m); };
-    s->onTick = [this, rp, sp, ap, fbT] {
+    s->onTick = [this, rp, sp, ap, fbT, gov] {
       ap->tick();
       if (needKey_.exchange(false)) rp->needKey();
       rp->tick(sp->rtt(), sp->lastFrame);
       uint32_t t = nowMs();
       if (t - *fbT >= 100) {
         *fbT = t; uint32_t g, e; sp->takeRxCounts(g, e);
-        Wr w; w.put(g).put(e).put(rp->queueDelay()); sp->send(FEEDBACK, w.b.data(), w.b.size());
-        Lock l(stM_); st_.lost += rp->lost.exchange(0);
+        uint32_t qd = rp->queueDelay(); Wr w; w.put(g).put(e).put(gov->report(cap_, t, qd)); sp->send(FEEDBACK, w.b.data(), w.b.size());
+        Lock l(stM_); st_.sway = std::max(st_.sway, qd); st_.lost += rp->lost.exchange(0);
       }
       if (onTick) onTick();
     };

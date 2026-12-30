@@ -200,7 +200,7 @@ struct GdiGrab {
 };
 
 void HostSession::capture() {
-  mfInit();
+  FastTimers fast; mfInit();
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
   DesktopFollower desk; desk.follow(true);
   Gpu gpu; Encoder enc; Blitter blit;

@@ -1,7 +1,7 @@
 comma := ,
 CXX = x86_64-w64-mingw32-g++-posix
 FLAGS = -std=c++20 -Os -Wall -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -ffunction-sections -fdata-sections -fno-ident -fstack-protector-strong $(EXTRA)
-LIBS = -static -s -Wl,--gc-sections,--dynamicbase,--nxcompat,--high-entropy-va -lws2_32 -liphlpapi -lwinhttp -lbcrypt -lcrypt32 -ld3d11 -ldxgi -lmfplat -lmfuuid -lstrmiids -lole32 -loleaut32 -luuid -luser32 -lgdi32 -lcomctl32 -lshell32 -ladvapi32 -lwtsapi32 -lpsapi -lavrt -lversion
+LIBS = -static -s -Wl,--gc-sections,--dynamicbase,--nxcompat,--high-entropy-va -lws2_32 -liphlpapi -lwinhttp -lbcrypt -lcrypt32 -ld3d11 -ldxgi -lmfplat -lmfuuid -lstrmiids -lole32 -loleaut32 -luuid -luser32 -lgdi32 -lcomctl32 -lshell32 -ladvapi32 -lwtsapi32 -lpsapi -lavrt -lversion -lwinmm
 COMMON = util crypto signal net video audio media host client pake pair update
 V = $(if $(VER),$(VER),$(shell cat VERSION))
 $(shell printf '\043define KARU_VER "%s"\n\043define KARU_VERC %s,0\n' '$(V)' '$(subst .,$(comma),$(V))' > src/version.new; cmp -s src/version.new src/version.h || cp src/version.new src/version.h; rm -f src/version.new)

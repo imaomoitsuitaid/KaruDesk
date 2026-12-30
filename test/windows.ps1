@@ -5,7 +5,7 @@ function Start-T($name, [string[]]$a) { Start-Process $t -ArgumentList $a -PassT
 function Done($name, $p, $sec) { if (-not $p.WaitForExit($sec * 1000)) { $p.Kill(); $script:bad += "$name (timeout)" } elseif (-not (Select-String -Quiet '^PASSED' "logs/$name.txt")) { $script:bad += $name } }
 
 $ps = [ordered]@{}
-foreach ($x in 'crypto','0','30','80','strangers','jitter') { $ps["unit-$x"] = Start-T "unit-$x" @('unit', $x) }
+foreach ($x in 'crypto','0','30','80','strangers','jitter','waits','governor') { $ps["unit-$x"] = Start-T "unit-$x" @('unit', $x) }
 $ps['codec'] = Start-T 'codec' @('codec')
 $i = 0; foreach ($u in 'wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','ntfy://ntfy.sh:443/') { $i++; $ps["relay-$i"] = Start-T "relay-$i" @('signal', $u) }
 $ps['pair'] = Start-T 'pair' @('pair', 'wss://broker.emqx.io:8084/mqtt')
@@ -37,10 +37,11 @@ $times = @(Select-String 'state: connected' logs/comeback.txt).Count; "::notice:
 Stop-Service KaruDesk; Start-Sleep 8; if (Get-Process KaruDesk -ErrorAction SilentlyContinue) { $bad += 'a proper stop did not hold' }; Start-Service KaruDesk
 Copy-Item "$env:ProgramData\KaruDesk\log.txt" logs/host-log.txt
 if (-not (Select-String -Quiet 'first picture' logs/client.txt)) { $bad += 'no picture' }
+if (-not (Select-String -Quiet 'picture is now' logs/client.txt)) { $bad += 'picture size did not follow the quality' }
 Start-Process $app '--host-remove' -Wait
 if (Get-Service KaruDesk -ErrorAction SilentlyContinue) { $bad += 'service left behind' }
 if (Test-Path "$env:ProgramData\KaruDesk") { $bad += 'data left behind' }
 
 Get-ChildItem logs | ForEach-Object { "=== $($_.Name)"; Get-Content $_ | Where-Object { $_ -notmatch '^ok' } }
-Get-Content logs/codec.txt, logs/idle.txt | Where-Object { $_ -match "decoded|encoder|idle" } | ForEach-Object { "::notice::$_" }
+Get-Content logs/codec.txt, logs/idle.txt, logs/unit-waits.txt, logs/unit-governor.txt | Where-Object { $_ -match "decoded|encoder|idle|Sleep|taken|limit " } | ForEach-Object { "::notice::$_" }
 if ($bad) { "FAILED: $($bad -join ', ')"; exit 1 }; 'all good'

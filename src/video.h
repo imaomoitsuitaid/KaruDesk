@@ -27,6 +27,15 @@ private:
   Event ev_; std::atomic<bool> stop_{false}; std::thread th_;
 };
 
+// Client side: keeps the picture under a limit of our own. The host slows down when it hears of delay and holds between 25 and 80 ms,
+// so reporting a little more than there is steers it; hosts of every version understand that.
+struct Governor {
+  uint32_t bytes = 0;                               // picture data since the last report
+  uint32_t report(uint32_t cap, uint32_t t, uint32_t delay);
+private:
+  double avg_ = 0; uint32_t last_ = 0;
+};
+
 // Client side: reassembles frames, asks for what is missing, hands them over in decodable order.
 class VideoRx {
 public:

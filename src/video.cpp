@@ -84,6 +84,13 @@ void VideoTx::onFeedback(const uint8_t* p, size_t n) {
   rate_ = (uint32_t)std::clamp<double>(rate, 500000, maxRate);
 }
 
+uint32_t Governor::report(uint32_t cap, uint32_t t, uint32_t delay) {
+  uint32_t dt = std::clamp<uint32_t>(t - last_, 1, 1000); last_ = t;
+  avg_ += (bytes * 8000.0 / dt - avg_) * std::min(1.0, dt / 300.0); bytes = 0;
+  if (!cap) return delay;
+  return std::max<uint32_t>(delay, avg_ > cap * 1.6 ? 201 : avg_ > cap ? 81 : avg_ > cap * 0.6 ? 40 : 0);
+}
+
 void VideoRx::onVideo(const uint8_t* p, size_t n) {
   Rd r(p, n); uint32_t id = r.get<uint32_t>(); uint16_t i = r.get<uint16_t>(), c = r.get<uint16_t>(); bool key = r.get<uint8_t>(); uint32_t ts = r.get<uint32_t>();
   if (!r.ok || !r.n || i >= c || (i + 1 < c && r.n != FRAG)) return;

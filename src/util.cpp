@@ -1,5 +1,6 @@
 #include "common.h"
 #include <shlobj.h>
+#include <mmsystem.h>
 #include <cstdarg>
 #include <cstdio>
 
@@ -10,6 +11,9 @@ double nowUs() {
   return (double)c.QuadPart * 1e6 / (double)f.QuadPart;
 }
 uint32_t nowMs() { return (uint32_t)(uint64_t)(nowUs() / 1000.0) + 1; }      // 0 is free to mean "never"
+
+FastTimers::FastTimers() { timeBeginPeriod(1); }
+FastTimers::~FastTimers() { timeEndPeriod(1); }
 
 static std::mutex gLogM;
 static std::wstring gLogPath;
