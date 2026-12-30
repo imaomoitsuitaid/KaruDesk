@@ -45,7 +45,8 @@ jobs:
         run: |
           v=v$(cat VERSION)$PRE      # previews are never picked up by the automatic update
           gh release view "$v" >/dev/null 2>&1 && { echo "$v is already out"; exit 0; }
-          gh release create "$v" out/KaruDesk.exe out/karutest.exe --title "KaruDesk $v" --notes-file CHANGES.md ${PRE:+--prerelease} --target "$GITHUB_SHA"
+          n=; [ "$PRE" ] && n=out/KaruDesk-$(cat VERSION).exe && cp out/KaruDesk.exe "$n"      # opened by hand, so the name has to tell it from older downloads
+          gh release create "$v" out/KaruDesk.exe out/karutest.exe $n --title "KaruDesk $v" --notes-file CHANGES.md ${PRE:+--prerelease} --target "$GITHUB_SHA"
   update:          # an older installed copy must bring itself to the release
     needs: release
     if: ${{ contains(github.event.head_commit.message, '[release]') }}
